@@ -1745,8 +1745,15 @@ function getPtoItemActions(
     ['cancelled', 'denied'].includes(item.status) &&
     (isPrivileged || filerUpn === myEmail);
 
+  const canEndEarly =
+    isPrivileged &&
+    item.type === 'batch' &&
+    item.leaveType === 'Maternity' &&
+    item.status === 'approved';
+
   return {
     filerUpn,
+    canEndEarly,
     canApprove,
     canDeny,
     canExternalApprove,
@@ -1790,6 +1797,10 @@ function renderPtoActionCell(item, context) {
     } else {
       html += `<button class="btn-cancel" data-id="${item.id}" data-action="cancel">Cancel</button>`;
     }
+  }
+
+  if (actions.canEndEarly) {
+    html += `<button class="btn-cancel" data-batch-id="${item.batchId}" data-action="end-early">End early</button>`;
   }
 
   if (actions.canDelete) {
@@ -2108,6 +2119,19 @@ async function ptoAction(id, batchId, action) {
       return false;
     }
   }
+  let returnDate = null;
+  if (action === 'end-early') {
+    returnDate = window.prompt('First day back at work (YYYY-MM-DD):');
+    if (returnDate === null) return false;
+    returnDate = returnDate.trim();
+    note = window.prompt('Reason for ending leave early (required):');
+    if (note === null) return false;
+    note = note.trim();
+    if (!returnDate || !note) {
+      alert('A return date and a reason are required.');
+      return false;
+    }
+  }
   if (action === 'external-approve') {
     note = window.prompt('External approval note (optional):');
     if (note === null) return false;
@@ -2120,7 +2144,9 @@ async function ptoAction(id, batchId, action) {
     const r = await apiFetch(url, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ note }),
+      body: JSON.stringify(
+        returnDate ? { note, return_date: returnDate } : { note },
+      ),
     });
     const j = await r.json().catch(() => ({}));
     if (!r.ok || !j.ok) {
@@ -2139,7 +2165,7 @@ async function ptoAction(id, batchId, action) {
 // Delegated click for approve/deny/cancel buttons (single and batch)
 document.addEventListener('click', async (e) => {
   const btn = e.target.closest(
-    '[data-action="approve"],[data-action="deny"],[data-action="cancel"],[data-action="external-approve"]',
+    '[data-action="approve"],[data-action="deny"],[data-action="cancel"],[data-action="external-approve"],[data-action="end-early"]',
   );
   if (!btn) return;
   const id = btn.dataset.id || null;
@@ -2167,7 +2193,41 @@ document.querySelectorAll('[data-pto-view]').forEach((btn) => {
   });
 });
 
+// Maternity leave has a fixed length, so "To" and "Hours" are locked
+function syncPtoMaternityFields() {
+  const type = qs('pto_leave_type');
+  const from = qs('pto_date');
+  const to = qs('pto_date_to');
+  const hours = qs('pto_hours');
+  const hint = qs('pto_maternity_hint');
+  if (!type || !from || !to || !hours) return;
+
+  const isMaternity = type.value === 'Maternity';
+  const days = Number(APP_CFG?.maternityLeaveCalendarDays) || 60;
+  hours.disabled = isMaternity;
+  to.readOnly = isMaternity;
+  if (hint) {
+    hint.hidden = !isMaternity;
+    hint.textContent = isMaternity
+      ? `Maternity leave is ${days} calendar days from the From date.`
+      : '';
+  }
+  if (isMaternity) {
+    hours.value = '8';
+    to.value = from.value ? ymdAddDays(from.value, days - 1) : '';
+    to.dataset.auto = '1';
+    syncPtoDayPartVisibility();
+  } else if (to.dataset.auto) {
+    to.value = '';
+    delete to.dataset.auto;
+  }
+  syncPtoRangeValidation();
+}
+
+qs('pto_leave_type')?.addEventListener('change', syncPtoMaternityFields);
+
 qs('pto_date')?.addEventListener('input', () => {
+  syncPtoMaternityFields();
   syncPtoRangeValidation();
 });
 
@@ -2251,6 +2311,7 @@ qs('formPto')?.addEventListener('submit', async (e) => {
       return;
     }
     qs('formPto').reset();
+    syncPtoMaternityFields();
     syncPtoRangeValidation();
     syncPtoDayPartVisibility();
     if (!isPrivileged) {

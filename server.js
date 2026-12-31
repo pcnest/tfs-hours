@@ -27,6 +27,13 @@ const {
   buildMissingHoursRows,
   resolveMissingHoursRange,
 } = require('./missing-hours');
+const {
+  MATERNITY_LEAVE_TYPE,
+  parseMaternityLeaveDays,
+  maternityEndDate,
+  creditedPtoHoursSql,
+  validateEndEarly,
+} = require('./leave-policy');
 
 const app = express();
 app.use(express.json({ limit: '10mb' }));
@@ -104,6 +111,9 @@ const PTO_APPROVAL_ENABLED =
 const PTO_EXTERNAL_MANUAL_FALLBACK_VISIBLE = parseBooleanEnv(
   process.env.PTO_EXTERNAL_MANUAL_FALLBACK_VISIBLE,
   false,
+);
+const MATERNITY_LEAVE_CALENDAR_DAYS = parseMaternityLeaveDays(
+  process.env.MATERNITY_LEAVE_CALENDAR_DAYS,
 );
 const EXTERNAL_PTO_RATE_LIMIT_MAX = 30;
 const EXTERNAL_PTO_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
@@ -309,6 +319,7 @@ app.get('/api/config', (req, res) => {
     smtpConfigured: !!(BREVO_API_KEY && NOTIFY_FROM_EMAIL),
     specialPtoWorkflowTeam: SPECIAL_PTO_WORKFLOW_TEAM || null,
     ptoExternalManualFallbackVisible: PTO_EXTERNAL_MANUAL_FALLBACK_VISIBLE,
+    maternityLeaveCalendarDays: MATERNITY_LEAVE_CALENDAR_DAYS,
   });
 });
 
@@ -2930,7 +2941,8 @@ async function resolveOffsetDeadlineYmd(
   db = pool,
 ) {
   const windowDays = Math.max(1, Number(workingDayWindow) || 1);
-  const scanTo = addDaysToYmd(anchorDate, 45);
+  // A maternity leave can cover the whole base window, so scan past it.
+  const scanTo = addDaysToYmd(anchorDate, 45 + MATERNITY_LEAVE_CALENDAR_DAYS);
   const sharedOffDays = await fetchSharedOffDays(anchorDate, scanTo);
   const ptoOffDays = request
     ? await fetchApprovedPtoDays(
@@ -6604,18 +6616,23 @@ app.post('/api/pto', requireAuth, async (req, res) => {
   let user_name = normText(unRaw);
   let user_upn = normText(uupnRaw) || user_name;
 
-  // Resolve date(s): prefer entry_date_from/to, fall back to entry_date
-  const dateFrom = validateDateStr(edFromRaw || edRaw);
-  const dateTo = validateDateStr(edToRaw || edFromRaw || edRaw);
-
-  const hours = validatePtoHours(hoursRaw ?? 8);
-  const rawDayPart = normText(dpRaw);
-  const validatedDayPart = validatePtoDayPart(rawDayPart);
   const leave_type_raw = normText(ltRaw);
   const leave_type =
     leave_type_raw && VALID_LEAVE_TYPES.has(leave_type_raw)
       ? leave_type_raw
       : 'Personal';
+  // Maternity leave is always full days for a configured number of calendar days
+  const isMaternity = leave_type === MATERNITY_LEAVE_TYPE;
+
+  // Resolve date(s): prefer entry_date_from/to, fall back to entry_date
+  const dateFrom = validateDateStr(edFromRaw || edRaw);
+  const dateTo = isMaternity
+    ? maternityEndDate(dateFrom, MATERNITY_LEAVE_CALENDAR_DAYS)
+    : validateDateStr(edToRaw || edFromRaw || edRaw);
+
+  const hours = isMaternity ? 8 : validatePtoHours(hoursRaw ?? 8);
+  const rawDayPart = isMaternity ? '' : normText(dpRaw);
+  const validatedDayPart = validatePtoDayPart(rawDayPart);
   const notes = normText(notesRaw);
 
   // Own-data roles: dev, qa — can only file PTO for themselves
@@ -6628,7 +6645,7 @@ app.post('/api/pto', requireAuth, async (req, res) => {
     return res
       .status(400)
       .json({ ok: false, error: 'user_name or user_upn is required' });
-  if (!dateFrom)
+  if (!dateFrom || !dateTo)
     return res.status(400).json({
       ok: false,
       error: 'entry_date (or entry_date_from) is required (YYYY-MM-DD)',
@@ -6657,7 +6674,8 @@ app.post('/api/pto', requireAuth, async (req, res) => {
       error: 'day_part is only allowed when hours is 4',
     });
 
-  const isRange = dateTo !== dateFrom;
+  // Maternity is always stored as a batch so it can be ended early
+  const isRange = isMaternity || dateTo !== dateFrom;
   const weekdays = isRange ? weekdaysInRange(dateFrom, dateTo) : [dateFrom];
   const day_part = requiresPtoDayPart(hours) ? validatedDayPart : null;
 
@@ -6666,7 +6684,7 @@ app.post('/api/pto', requireAuth, async (req, res) => {
       ok: false,
       error: 'date range contains no working days (Mon–Fri)',
     });
-  if (weekdays.length > PTO_MAX_WORKING_DAYS)
+  if (!isMaternity && weekdays.length > PTO_MAX_WORKING_DAYS)
     return res.status(400).json({
       ok: false,
       error: `date range exceeds the maximum of ${PTO_MAX_WORKING_DAYS} working days`,
@@ -6695,6 +6713,32 @@ app.post('/api/pto', requireAuth, async (req, res) => {
       filerTeam = resolved.user.team || null;
     }
     filerTeam = await resolvePtoFilerTeam(user_upn, filerTeam);
+
+    // Maternity leave may not overlap any other active leave, in either order
+    const overlapRes = await pool.query(
+      `SELECT entry_date::text AS entry_date, leave_type
+       FROM public.pto_entries
+       WHERE entry_date = ANY($1::date[])
+         AND status NOT IN ('denied','cancelled')
+         AND (LOWER(COALESCE(user_upn,'')) = LOWER($2) OR LOWER(COALESCE(user_name,'')) = LOWER($3))
+         AND ($4::boolean OR leave_type = $5)
+       ORDER BY entry_date ASC
+       LIMIT 1`,
+      [
+        weekdays,
+        user_upn,
+        user_name || user_upn,
+        isMaternity,
+        MATERNITY_LEAVE_TYPE,
+      ],
+    );
+    const overlap = overlapRes.rows[0];
+    if (overlap) {
+      return res.status(409).json({
+        ok: false,
+        error: `overlaps existing ${overlap.leave_type} leave on ${overlap.entry_date}`,
+      });
+    }
 
     let savedRows;
 
@@ -6761,6 +6805,10 @@ app.post('/api/pto', requireAuth, async (req, res) => {
 
     const savedRow = savedRows[0];
     const totalHours = hours * savedRows.length;
+    const maternityDaysLabel = isMaternity
+      ? `${MATERNITY_LEAVE_CALENDAR_DAYS} calendar days (${savedRows.length} working days)`
+      : null;
+    const durationLabel = maternityDaysLabel || `${fmtH(totalHours)} hrs`;
 
     // Send email (async, non-blocking to response):
     //   - pending:  approval notification with PDF attached → to approvers, CC filer
@@ -6774,6 +6822,7 @@ app.post('/api/pto', requireAuth, async (req, res) => {
             entryDate: dateFrom,
             entryDateTo: isRange ? dateTo : null,
             totalDays: savedRows.length,
+            daysLabel: maternityDaysLabel,
             hours,
             dayPart: day_part,
             leaveType: leave_type,
@@ -6798,6 +6847,8 @@ app.post('/api/pto', requireAuth, async (req, res) => {
                   day: 'numeric',
                   year: 'numeric',
                 });
+              if (maternityDaysLabel)
+                return `${fmtShort(f)} \u2013 ${fmtShort(t)}`;
               return `${fmtShort(f)} \u2013 ${fmtShort(t)} (${savedRows.length} day${savedRows.length !== 1 ? 's' : ''}, ${fmtH(totalHours)} hrs)`;
             }
             const d = new Date(dateFrom + 'T00:00:00');
@@ -6848,7 +6899,7 @@ app.post('/api/pto', requireAuth, async (req, res) => {
 <p><strong>${escapeEmailHtml(user_name || user_upn)}</strong> has filed a Leave Request and it needs your approval.</p>
 <p style="font-family:sans-serif;font-size:13px;line-height:1.8">
   <strong>Leave Date:</strong> ${escapeEmailHtml(_fmtDateLabel)}<br>
-  <strong>Leave Duration:</strong> ${fmtH(totalHours)} hrs<br>
+  <strong>Leave Duration:</strong> ${durationLabel}<br>
   ${buildPtoDayPartHtml(day_part)}
   <strong>Leave Type:</strong> ${escapeEmailHtml(leave_type)}<br>
   <strong>Reason for Leave:</strong> ${escapeEmailHtml(notes || '—')}
@@ -6856,7 +6907,7 @@ app.post('/api/pto', requireAuth, async (req, res) => {
 <p>Please see the attached Leave Request form for reference.</p>
 <p>Thank you for your review.</p>
 <p style="color:#999;font-size:11px;">Automated message &mdash; TFS Hours Report. Please do not reply to this email.</p>`,
-                text: `Hi @Team,\n\n${user_name || user_upn} has filed a Leave Request and it needs your approval.\n\nLeave Date: ${_fmtDateLabel}\nLeave Duration: ${fmtH(totalHours)} hrs${buildPtoDayPartText(day_part)}\nLeave Type: ${leave_type}\nReason for Leave: ${notes || '—'}\n\nPlease see the attached Leave Request form for reference.\n\nThank you for your review.\n\n---\nAutomated message — TFS Hours Report. Please do not reply to this email.`,
+                text: `Hi @Team,\n\n${user_name || user_upn} has filed a Leave Request and it needs your approval.\n\nLeave Date: ${_fmtDateLabel}\nLeave Duration: ${durationLabel}${buildPtoDayPartText(day_part)}\nLeave Type: ${leave_type}\nReason for Leave: ${notes || '—'}\n\nPlease see the attached Leave Request form for reference.\n\nThank you for your review.\n\n---\nAutomated message — TFS Hours Report. Please do not reply to this email.`,
                 attachments: [pdfAttachment],
               });
             }
@@ -6874,14 +6925,14 @@ app.post('/api/pto', requireAuth, async (req, res) => {
               html: `<p>Hi ${escapeEmailHtml(user_name || user_upn)},</p>
 <p>Your Leave Request for <strong>${escapeEmailHtml(_fmtDateLabel)}</strong> has been <strong>automatically approved</strong>.</p>
 <p style="font-family:sans-serif;font-size:13px;line-height:1.8">
-  <strong>Leave Duration:</strong> ${fmtH(totalHours)} hrs<br>
+  <strong>Leave Duration:</strong> ${durationLabel}<br>
   ${buildPtoDayPartHtml(day_part)}
   <strong>Leave Type:</strong> ${escapeEmailHtml(leave_type)}<br>
   <strong>Reason for Leave:</strong> ${escapeEmailHtml(notes || '—')}
 </p>
 <p>Please see the attached Leave Request form for your records.</p>
 <p style="color:#999;font-size:11px;">Automated message &mdash; TFS Hours Report. Please do not reply to this email.</p>`,
-              text: `Hi ${user_name || user_upn},\n\nYour Leave Request for ${_fmtDateLabel} has been automatically approved.\n\nLeave Duration: ${fmtH(totalHours)} hrs${buildPtoDayPartText(day_part)}\nLeave Type: ${leave_type}\nReason for Leave: ${notes || '—'}\n\n---\nAutomated message — TFS Hours Report. Please do not reply to this email.`,
+              text: `Hi ${user_name || user_upn},\n\nYour Leave Request for ${_fmtDateLabel} has been automatically approved.\n\nLeave Duration: ${durationLabel}${buildPtoDayPartText(day_part)}\nLeave Type: ${leave_type}\nReason for Leave: ${notes || '—'}\n\n---\nAutomated message — TFS Hours Report. Please do not reply to this email.`,
               attachments: [pdfAttachment],
             });
           }
@@ -7560,6 +7611,88 @@ app.delete('/api/pto/batch/:batchId', requireAuth, async (req, res) => {
     res.status(500).json({ ok: false, error: String(e?.message || e) });
   }
 });
+
+// ---------- Maternity: end early ----------
+// Days already taken stay approved. Remaining days are cancelled and moved to a
+// new batch so that every batch keeps a single status.
+app.patch(
+  '/api/pto/batch/:batchId/end-early',
+  requireAuth,
+  async (req, res) => {
+    if (req.userRole !== 'admin' && req.userRole !== 'pm')
+      return res.status(403).json({ ok: false, error: 'forbidden' });
+    const { batchId } = req.params;
+    const returnDate = validateDateStr(req.body?.return_date);
+    const note = normText(req.body?.note) || null;
+    if (!note)
+      return res.status(400).json({ ok: false, error: 'reason is required' });
+
+    let client;
+    let entry;
+    let cancelledRows;
+    try {
+      client = await pool.connect();
+      await client.query('BEGIN');
+      const batchRes = await client.query(
+        `SELECT id, user_upn, user_name, entry_date::text, leave_type, status
+         FROM public.pto_entries
+         WHERE batch_id = $1
+         ORDER BY entry_date ASC
+         FOR UPDATE`,
+        [batchId],
+      );
+      const error = validateEndEarly(batchRes.rows, returnDate);
+      if (error) {
+        await client.query('ROLLBACK');
+        return res
+          .status(batchRes.rows.length ? 400 : 404)
+          .json({ ok: false, error });
+      }
+      entry = batchRes.rows[0];
+      const r = await client.query(
+        `UPDATE public.pto_entries
+         SET status = 'cancelled', cancelled_by = $1, cancelled_at = NOW(),
+             cancel_note = $2, batch_id = $3
+         WHERE batch_id = $4 AND entry_date >= $5::date
+         RETURNING id, entry_date::text`,
+        [req.userEmail, note, crypto.randomUUID(), batchId, returnDate],
+      );
+      await client.query('COMMIT');
+      cancelledRows = r.rows;
+    } catch (e) {
+      await client?.query('ROLLBACK').catch(() => {});
+      return res.status(500).json({ ok: false, error: String(e?.message || e) });
+    } finally {
+      client?.release();
+    }
+
+    if (
+      BREVO_API_KEY &&
+      NOTIFY_FROM_EMAIL &&
+      String(entry.user_upn).includes('@')
+    ) {
+      (async () => {
+        try {
+          const name = entry.user_name || entry.user_upn;
+          const actor = req.userName || req.userEmail;
+          const text = `Hi ${name},\n\nYour maternity leave was ended early by ${actor}. Leave from ${returnDate} onward has been cancelled.\nReason: ${note}\n\n---\nAutomated message — TFS Hours Report. Please do not reply to this email.`;
+          await createMailTransporter().sendMail({
+            from: `"${NOTIFY_FROM_NAME}" <${NOTIFY_FROM_EMAIL}>`,
+            to: entry.user_upn,
+            cc: mergeCC(NOTIFY_CC_EMAIL),
+            subject: `Maternity Leave Ended Early – ${name} – ${returnDate}`,
+            html: `<p>Hi ${escapeEmailHtml(name)},</p><p>Your maternity leave was ended early by ${escapeEmailHtml(actor)}. Leave from <strong>${escapeEmailHtml(returnDate)}</strong> onward has been cancelled.</p><p><strong>Reason:</strong> ${escapeEmailHtml(note)}</p><p style="color:#999;font-size:11px;">Automated message &mdash; TFS Hours Report. Please do not reply to this email.</p>`,
+            text,
+          });
+        } catch (emailErr) {
+          console.error('PTO end-early email error:', emailErr);
+        }
+      })();
+    }
+
+    res.json({ ok: true, cancelled: cancelledRows.length });
+  },
+);
 
 // ---------- PTO Approval / Denial ----------
 
@@ -8567,6 +8700,7 @@ function generatePtoPdf({
   entryDate,
   entryDateTo, // null for single-day
   totalDays, // number of working days (for range)
+  daysLabel, // overrides the computed day count (maternity)
   hours,
   dayPart,
   leaveType,
@@ -8645,7 +8779,7 @@ function generatePtoPdf({
       ...(formatPtoDayPart(dayPart)
         ? [['Day Part', formatPtoDayPart(dayPart)]]
         : []),
-      ['Total Number of Days Applied', daysStr],
+      ['Total Number of Days Applied', daysLabel || daysStr],
       ['Reason for Leave', notes || '—'],
     ];
 
@@ -8735,7 +8869,7 @@ app.get('/api/hours/metrics', requireAuth, async (req, res) => {
       ptoWhere += ` AND (COALESCE(user_name,'') ILIKE $${filterIdx} OR COALESCE(user_upn,'') ILIKE $${filterIdx})`;
     }
     const ptoR = await pool.query(
-      `SELECT COALESCE(SUM(hours), 0) AS pto_hours FROM public.pto_entries WHERE ${ptoWhere}`,
+      `SELECT COALESCE(SUM(${creditedPtoHoursSql('p')}), 0) AS pto_hours FROM public.pto_entries p WHERE ${ptoWhere}`,
       ptoParams,
     );
     const individualPtoHours = Number(ptoR.rows[0]?.pto_hours ?? 0);
@@ -8773,11 +8907,11 @@ async function computeUserHours(fromStr, toStr, fromUtc, toExclusiveUtc) {
   const requiredHours = Math.max(0, weekdayHours - sharedOffHours);
 
   const ptoR = await pool.query(
-    `SELECT LOWER(TRIM(COALESCE(user_name, user_upn))) AS name_key,
-            COALESCE(SUM(hours), 0) AS pto_hours
-     FROM public.pto_entries
-     WHERE entry_date BETWEEN $1::date AND $2::date
-       AND status = 'approved'
+    `SELECT LOWER(TRIM(COALESCE(p.user_name, p.user_upn))) AS name_key,
+            COALESCE(SUM(${creditedPtoHoursSql('p')}), 0) AS pto_hours
+     FROM public.pto_entries p
+     WHERE p.entry_date BETWEEN $1::date AND $2::date
+       AND p.status = 'approved'
      GROUP BY 1`,
     [fromStr, toStr],
   );

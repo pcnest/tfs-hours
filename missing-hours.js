@@ -147,6 +147,7 @@ function buildMissingHoursRows(hours, threshold) {
 
 module.exports = {
   VALID_MISSING_HOURS_PERIODS,
+  addYmdDays,
   buildMissingHoursRows,
   resolveMissingHoursRange,
 };
