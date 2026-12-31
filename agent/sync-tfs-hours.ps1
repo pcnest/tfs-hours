@@ -228,7 +228,8 @@ Write-Host "WIQL query took: $((Get-Date) - $start).TotalSeconds seconds."
 
 $taskIds = @()
 if ($wiqlR.workItems) {
-  $taskIds = $wiqlR.workItems | ForEach-Object { $_.id }
+  # @() keeps a single result as a list; Chunk returns nothing for a bare number.
+  $taskIds = @($wiqlR.workItems | ForEach-Object { $_.id })
 }
 
 if (-not $taskIds -or $taskIds.Count -eq 0) {

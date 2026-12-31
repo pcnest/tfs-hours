@@ -17,6 +17,7 @@ function Invoke-RestMethod {
   if ($Uri -like '*/wiql?*') {
     Set-Content -Path $env:FAKE_WIQL_TIME -Value $now.ToString('o')
     if ($env:FAKE_CASE -eq 'no-tasks') { return [pscustomobject]@{ workItems = @() } }
+    if ($env:FAKE_CASE -eq 'one-task') { return [pscustomobject]@{ workItems = @([pscustomobject]@{ id = 101 }) } }
     return [pscustomobject]@{ workItems = @([pscustomobject]@{ id = 101 }, [pscustomobject]@{ id = 102 }) }
   }
   $offset = if ($env:FAKE_CASE -eq 'seen-before-start') { -10 } else { 0.5 }
@@ -122,4 +123,10 @@ test('hours agent leaves the watermark alone when the upload is rejected', () =>
   const run = runAgent('rejected');
   assert.equal(run.status, 1, run.output);
   assert.equal(run.watermark, run.previous);
+});
+
+test('hours agent uploads the hours when exactly one task changed', () => {
+  const run = runAgent('one-task');
+  assert.equal(run.status, 0, run.output);
+  assert.match(run.output, /Posting rows: 1 ->/);
 });
