@@ -219,6 +219,10 @@ ORDER BY [System.ChangedDate] ASC
 }
 
 $start = Get-Date
+# The watermark must never pass this point: hours saved after it may be missed by
+# this run, so the next run has to look for them again (with a 5-minute buffer).
+$RunStartUtc = [DateTime]::UtcNow
+$EmptyRunWatermarkUtc = $RunStartUtc.AddMinutes(-5)
 $wiqlR = Invoke-Tfs "POST" $WiqlUrl $wiql
 Write-Host "WIQL query took: $((Get-Date) - $start).TotalSeconds seconds."
 
@@ -229,8 +233,8 @@ if ($wiqlR.workItems) {
 
 if (-not $taskIds -or $taskIds.Count -eq 0) {
   Write-Host "No tasks changed since $SinceIso"
-  # still advance watermark to now so you don't re-scan repeatedly
-  Write-LastSyncUtc ([DateTime]::UtcNow)
+  # still advance the watermark so you don't re-scan repeatedly
+  Write-LastSyncUtc $EmptyRunWatermarkUtc
   exit 0
 }
 
@@ -403,7 +407,7 @@ Write-Host "Posting rows: $($taskRows.Count) -> $SyncUrl"
 
 if ($taskRows.Count -eq 0) {
   Write-Host "No new rows to sync — skipping POST and advancing watermark."
-  Write-LastSyncUtc ([DateTime]::UtcNow)
+  Write-LastSyncUtc $EmptyRunWatermarkUtc
   exit 0
 }
 
@@ -422,11 +426,7 @@ Write-Host "SYNC OK: runId=$($r.runId) runAt=$($r.runAt) count=$($r.count)"
 # advance watermark — subtract a 5-minute safety buffer so any revisions that
 # landed right at the edge of this window are always re-scanned next run,
 # preventing the watermark-race data loss seen with tightly-clustered saves.
-if ($MaxSeenUtc -gt (Get-MaxAllowedObservedUtc)) {
-  $safeWriteUtc = [DateTime]::UtcNow
-  Write-Warning "Clamping future watermark before write: $($MaxSeenUtc.ToString('o')) -> $($safeWriteUtc.ToString('o'))"
-  $MaxSeenUtc = $safeWriteUtc
-}
+if ($MaxSeenUtc -gt $RunStartUtc) { $MaxSeenUtc = $RunStartUtc }
 $MaxSeenUtc = $MaxSeenUtc.AddMinutes(-5)
-Write-Host "Advancing watermark to (max seen - 5 min): $($MaxSeenUtc.ToString('o'))"
+Write-Host "Advancing watermark to (earlier of max seen and run start, - 5 min): $($MaxSeenUtc.ToString('o'))"
 Write-LastSyncUtc $MaxSeenUtc
