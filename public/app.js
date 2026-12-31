@@ -28,7 +28,9 @@ let OFFSET_CREATE_IDEMPOTENCY_KEY = null;
 let OFFSET_SAVE_IN_FLIGHT = false;
 const OFFSET_UI_ENABLED = true; // set to false to hide the "Offset Requests" tab and related UI
 const PTO_ARCHIVE_EXPANDED = new Set();
+const WORK_HOLIDAY_ARCHIVE_EXPANDED = new Set();
 const PTO_FINAL_STATUSES = new Set(['approved', 'denied', 'cancelled']);
+const PTO_NOT_TAKEN_STATUSES = new Set(['denied', 'cancelled']);
 
 function token() {
   return localStorage.getItem('tfsHoursToken');
@@ -972,6 +974,60 @@ async function loadWorkHolidays() {
   }
 }
 
+function renderWorkHolidayRow(r, isPrivileged, extraAttrs = '') {
+  return `
+      <tr${extraAttrs}>
+        <td data-label="Date">${escapeHtml(r.date)}</td>
+        <td data-label="Type">${escapeHtml(r.typeLabel)}</td>
+        <td data-label="Name / Notes">${escapeHtml(r.text || '')}</td>
+        <td data-label="Hours">${fmtHours(r.hours)}</td>
+        <td class="cell-actions" data-label="Actions"${isPrivileged ? '' : ' data-empty="true"'}>${isPrivileged ? `<button class="btn-del" data-id="${r.id}" data-type="${r.type}">Delete</button>` : ''}</td>
+      </tr>`;
+}
+
+// Years before the current report-zone year, one collapsed group each.
+function renderWorkHolidayArchive(rows, isPrivileged) {
+  const groups = new Map();
+  rows.forEach((r) => {
+    const year = String(r.date || '').slice(0, 4);
+    if (!groups.has(year)) groups.set(year, []);
+    groups.get(year).push(r);
+  });
+
+  return [...groups.keys()]
+    .sort((a, b) => b.localeCompare(a))
+    .map((year) => {
+      const yearRows = groups.get(year);
+      const expanded = WORK_HOLIDAY_ARCHIVE_EXPANDED.has(year);
+      const meta = `${yearRows.length} entr${yearRows.length === 1 ? 'y' : 'ies'}`;
+      return (
+        `<tr class="pto-archive-month-row">
+          <td colspan="5">
+            <button type="button" class="pto-archive-toggle" data-holiday-year="${escapeHtml(year)}" aria-expanded="${expanded ? 'true' : 'false'}">
+              <span class="pto-archive-label">Archive ${escapeHtml(year)}</span>
+              <span class="pto-archive-meta">${meta}</span>
+              <span class="pto-archive-chevron" aria-hidden="true">
+                <svg viewBox="0 0 12 12" focusable="false">
+                  <path d="M2.25 4.5 6 8.25 9.75 4.5" />
+                </svg>
+              </span>
+            </button>
+          </td>
+        </tr>` +
+        yearRows
+          .map((r) =>
+            renderWorkHolidayRow(
+              r,
+              isPrivileged,
+              ` data-holiday-group="${escapeHtml(year)}"${expanded ? '' : ' hidden'}`,
+            ),
+          )
+          .join('')
+      );
+    })
+    .join('');
+}
+
 function renderWorkHolidays(rows) {
   const tbody = qs('tbodyWorkHolidays');
   const isPrivileged =
@@ -980,19 +1036,31 @@ function renderWorkHolidays(rows) {
     tbody.innerHTML = `<tr><td colspan="5" class="muted">No work holidays defined.</td></tr>`;
     return;
   }
-  tbody.innerHTML = rows
-    .map(
-      (r) => `
-      <tr>
-        <td data-label="Date">${escapeHtml(r.date)}</td>
-        <td data-label="Type">${escapeHtml(r.typeLabel)}</td>
-        <td data-label="Name / Notes">${escapeHtml(r.text || '')}</td>
-        <td data-label="Hours">${fmtHours(r.hours)}</td>
-        <td class="cell-actions" data-label="Actions"${isPrivileged ? '' : ' data-empty="true"'}>${isPrivileged ? `<button class="btn-del" data-id="${r.id}" data-type="${r.type}">Delete</button>` : ''}</td>
-      </tr>`,
-    )
-    .join('');
+  const currentYear = ymdTodayInReportTz().slice(0, 4);
+  const isArchived = (r) => String(r.date || '').slice(0, 4) < currentYear;
+  const current = rows.filter((r) => !isArchived(r));
+  const currentHtml = current.length
+    ? current.map((r) => renderWorkHolidayRow(r, isPrivileged)).join('')
+    : `<tr><td colspan="5" class="muted">No work holidays for ${currentYear} or later.</td></tr>`;
+  tbody.innerHTML =
+    currentHtml +
+    renderWorkHolidayArchive(rows.filter(isArchived), isPrivileged);
 }
+
+qs('tbodyWorkHolidays')?.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-holiday-year]');
+  if (!btn) return;
+  const year = btn.dataset.holidayYear;
+  const expand = !WORK_HOLIDAY_ARCHIVE_EXPANDED.has(year);
+  if (expand) WORK_HOLIDAY_ARCHIVE_EXPANDED.add(year);
+  else WORK_HOLIDAY_ARCHIVE_EXPANDED.delete(year);
+  btn.setAttribute('aria-expanded', expand ? 'true' : 'false');
+  qs('tbodyWorkHolidays')
+    .querySelectorAll(`[data-holiday-group="${year}"]`)
+    .forEach((row) => {
+      row.hidden = !expand;
+    });
+});
 
 function syncWorkHolidayFormFields() {
   const type = qs('work_holiday_type')?.value || 'holiday';
@@ -1267,6 +1335,7 @@ function ptoItemCalendarEntries(item) {
       date: row.entry_date,
       hours: Number(row.hours || 0),
       dayPart: row.day_part || item.dayPart || '',
+      status: row.status,
       item,
     }));
   }
@@ -1373,7 +1442,11 @@ function renderPtoCalendar(rows, offDays = PTO_CALENDAR_OFF_DAYS) {
   const context = ptoRenderContext();
   if (title) title.textContent = ptoMonthLabel(monthKey);
 
-  const items = normalizePtoItems(rows).sort((a, b) => {
+  const showInactive = qs('chkShowInactive')?.checked || false;
+  const visibleRows = showInactive
+    ? rows
+    : rows.filter((r) => !PTO_NOT_TAKEN_STATUSES.has(r.status));
+  const items = normalizePtoItems(visibleRows).sort((a, b) => {
     const actionDiff =
       (getPtoItemActions(a, context).isActionRequired ? 0 : 1) -
       (getPtoItemActions(b, context).isActionRequired ? 0 : 1);
@@ -1391,6 +1464,9 @@ function renderPtoCalendar(rows, offDays = PTO_CALENDAR_OFF_DAYS) {
       if (entry.date < range.startYmd || entry.date > range.endYmd) return;
       if (!entriesByDate.has(entry.date)) entriesByDate.set(entry.date, []);
       entriesByDate.get(entry.date).push(entry);
+      // Cancelled or denied PTO is not time off, so it never counts toward the day total.
+      const status = entry.status || item.status;
+      if (PTO_NOT_TAKEN_STATUSES.has(status)) return;
       const h = Number(entry.hours || 0);
       hoursByDate.set(entry.date, (hoursByDate.get(entry.date) || 0) + (Number.isFinite(h) ? h : 0));
     });
@@ -1420,8 +1496,8 @@ function renderPtoCalendar(rows, offDays = PTO_CALENDAR_OFF_DAYS) {
       .map((entry) => renderPtoCalendarOffChip(entry))
       .join('');
     const ptoChips = dayEntries
-      .map(({ item, hours, dayPart }) => {
-        const status = ptoSafeStatusClass(item.status);
+      .map(({ item, hours, dayPart, status: entryStatus }) => {
+        const status = ptoSafeStatusClass(entryStatus || item.status);
         const duration = ptoCalendarDurationLabel(hours, dayPart);
         const leaveType = item.leaveType || 'PTO';
         const meta = `${duration}${item.type === 'batch' ? ' batch' : ''} - ${leaveType}`;
@@ -1495,6 +1571,9 @@ function updatePtoListControlVisibility() {
 
   const chk = qs('chkActionRequired');
   if (chk) chk.disabled = !showActionFilter;
+
+  const ptoInactiveFilterWrap = qs('ptoInactiveFilterWrap');
+  if (ptoInactiveFilterWrap) ptoInactiveFilterWrap.hidden = !useCalendar;
 }
 
 function normalizePtoItems(rows) {
@@ -2073,6 +2152,9 @@ document.addEventListener('click', async (e) => {
 });
 
 qs('chkActionRequired')?.addEventListener('change', () => loadPtoEntries());
+qs('chkShowInactive')?.addEventListener('change', () =>
+  renderPtoCalendar(PTO_LAST_ROWS),
+);
 
 document.querySelectorAll('[data-pto-view]').forEach((btn) => {
   btn.addEventListener('click', () => {
