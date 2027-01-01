@@ -34,6 +34,10 @@ const {
   creditedPtoHoursSql,
   validateEndEarly,
 } = require('./leave-policy');
+const {
+  SPECIAL_PTO_WORKFLOW_ROLES,
+  decidePtoFiling,
+} = require('./pto-rules');
 
 const app = express();
 app.use(express.json({ limit: '10mb' }));
@@ -5848,7 +5852,7 @@ async function resolveRegisteredPtoUser(userName, userUpn) {
   const upn = normText(userUpn);
   if (upn) {
     const byEmail = await pool.query(
-      `SELECT email, COALESCE(NULLIF(name, ''), email) AS name, team
+      `SELECT email, COALESCE(NULLIF(name, ''), email) AS name, team, role
        FROM public.users
        WHERE email IS NOT NULL
          AND email <> ''
@@ -5861,7 +5865,7 @@ async function resolveRegisteredPtoUser(userName, userUpn) {
   const name = normText(userName);
   if (name) {
     const byName = await pool.query(
-      `SELECT email, COALESCE(NULLIF(name, ''), email) AS name, team
+      `SELECT email, COALESCE(NULLIF(name, ''), email) AS name, team, role
        FROM public.users
        WHERE email IS NOT NULL
          AND email <> ''
@@ -6322,11 +6326,21 @@ ${denialNote ? `<p><strong>Reason:</strong> ${escapeEmailHtml(denialNote)}</p>` 
   });
 }
 
+// A special-team QA or lead request that already carries a PM approval while it
+// waits on the external approver was filed by that PM on the employee's behalf.
+function isPmFiledExternalPto(entry) {
+  return (
+    ['qa', 'lead'].includes(entry?.filer_role) && !!entry?.approved_by_pm
+  );
+}
+
 function getExternalTokenApprovalTransition(entry) {
   if (!isSpecialPtoWorkflow(entry))
     return { error: 'entry is not in the special PTO workflow' };
   if (entry?.status !== 'external_pending')
     return { error: 'entry is not awaiting external approval' };
+  if (isPmFiledExternalPto(entry))
+    return { nextStatus: 'approved', notification: 'final_approved' };
   if (entry.filer_role === 'qa')
     return {
       nextStatus: 'lead_approved',
@@ -6635,10 +6649,13 @@ app.post('/api/pto', requireAuth, async (req, res) => {
   const validatedDayPart = validatePtoDayPart(rawDayPart);
   const notes = normText(notesRaw);
 
-  // Own-data roles: dev, qa — can only file PTO for themselves
-  if (OWN_DATA_ROLES.has(req.userRole)) {
+  // Only PM and admin can file for someone else. For everyone else the name
+  // and email come from the login, whatever the request body says.
+  const canFileForOthers =
+    req.userRole === 'admin' || req.userRole === 'pm';
+  if (!canFileForOthers) {
     user_upn = req.userEmail;
-    if (!user_name) user_name = req.userName;
+    user_name = req.userName || req.userEmail;
   }
 
   if (!user_name && !user_upn)
@@ -6690,20 +6707,12 @@ app.post('/api/pto', requireAuth, async (req, res) => {
       error: `date range exceeds the maximum of ${PTO_MAX_WORKING_DAYS} working days`,
     });
 
-  // admin PTOs are auto-approved; workflow can also be disabled globally via PTO_APPROVAL_ENABLED=false
-  const initialStatus =
-    req.userRole === 'admin' || !PTO_APPROVAL_ENABLED ? 'approved' : 'pending';
-  const filerRole = req.userRole;
   let filerTeam = req.userTeam || null;
   const batchId = isRange ? crypto.randomUUID() : null;
-  const ptoRootThreadUuid =
-    initialStatus === 'pending' ? crypto.randomUUID() : null;
-  const ptoRootMessageId = ptoRootThreadUuid
-    ? `<${ptoRootThreadUuid}@tfs-hours>`
-    : null;
 
   try {
-    if (req.userRole === 'admin' || req.userRole === 'pm') {
+    let employeeRole = req.userRole;
+    if (canFileForOthers) {
       const resolved = await resolveRegisteredPtoUser(user_name, user_upn);
       if (resolved.error) {
         return res.status(400).json({ ok: false, error: resolved.error });
@@ -6711,8 +6720,36 @@ app.post('/api/pto', requireAuth, async (req, res) => {
       user_upn = resolved.user.email;
       user_name = resolved.user.name;
       filerTeam = resolved.user.team || null;
+      employeeRole = resolved.user.role;
     }
     filerTeam = await resolvePtoFilerTeam(user_upn, filerTeam);
+    const onBehalf = normIdentity(user_upn) !== normIdentity(req.userEmail);
+
+    const decision = decidePtoFiling({
+      approvalEnabled: PTO_APPROVAL_ENABLED,
+      actor: { email: req.userEmail, role: req.userRole, team: req.userTeam },
+      employee: { email: user_upn, role: employeeRole, team: filerTeam },
+      specialTeam: isSpecialPtoTeamName(filerTeam),
+    });
+    if (decision.error)
+      return res.status(403).json({ ok: false, error: decision.error });
+    const { filerRole, status: initialStatus, approvedByPm } = decision;
+    const needsExternal = initialStatus === 'external_pending';
+    if (needsExternal && !hasSpecialPtoExternalApprovers())
+      return res.status(503).json({
+        ok: false,
+        error: 'special PTO external approver email is not configured',
+      });
+    if (needsExternal && !hasExternalPtoEmailDelivery())
+      return res.status(503).json({
+        ok: false,
+        error: 'PTO external approval email delivery is not configured',
+      });
+    const ptoRootThreadUuid =
+      initialStatus === 'approved' ? null : crypto.randomUUID();
+    const ptoRootMessageId = ptoRootThreadUuid
+      ? `<${ptoRootThreadUuid}@tfs-hours>`
+      : null;
 
     // Maternity leave may not overlap any other active leave, in either order
     const overlapRes = await pool.query(
@@ -6740,67 +6777,71 @@ app.post('/api/pto', requireAuth, async (req, res) => {
       });
     }
 
+    // The rows, any PM approval and any external approval links are saved
+    // together. A single day has batch_id = NULL.
     let savedRows;
-
-    if (isRange) {
-      // Insert all weekday rows in a single transaction
-      const client = await pool.connect();
-      try {
-        await client.query('BEGIN');
-        const insertedRows = [];
-        for (const d of weekdays) {
-          const r = await client.query(
-            `INSERT INTO public.pto_entries
-               (user_upn, user_name, entry_date, hours, day_part, leave_type, notes, status, filer_role, filer_team, batch_id, email_message_id)
-             VALUES ($1, $2, $3::date, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-             RETURNING id, user_upn, user_name, entry_date::text, hours, day_part, leave_type, notes, status, filer_role, filer_team, batch_id, email_message_id`,
-            [
-              user_upn,
-              user_name,
-              d,
-              hours,
-              day_part,
-              leave_type,
-              notes,
-              initialStatus,
-              filerRole,
-              filerTeam,
-              batchId,
-              ptoRootMessageId,
-            ],
-          );
-          insertedRows.push(r.rows[0]);
-        }
-        await client.query('COMMIT');
-        savedRows = insertedRows;
-      } catch (txErr) {
-        await client.query('ROLLBACK');
-        throw txErr;
-      } finally {
-        client.release();
+    let externalTokenRecords = [];
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const insertedRows = [];
+      for (const d of weekdays) {
+        const r = await client.query(
+          `INSERT INTO public.pto_entries
+             (user_upn, user_name, entry_date, hours, day_part, leave_type, notes, status, filer_role, filer_team, batch_id, email_message_id)
+           VALUES ($1, $2, $3::date, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+           RETURNING id, user_upn, user_name, entry_date::text, hours, day_part, leave_type, notes, status, filer_role, filer_team, batch_id, email_message_id`,
+          [
+            user_upn,
+            user_name,
+            d,
+            hours,
+            day_part,
+            leave_type,
+            notes,
+            initialStatus,
+            filerRole,
+            filerTeam,
+            batchId,
+            ptoRootMessageId,
+          ],
+        );
+        insertedRows.push(r.rows[0]);
       }
-    } else {
-      // Single-date: existing behaviour, batch_id = NULL
-      const r = await pool.query(
-        `INSERT INTO public.pto_entries
-           (user_upn, user_name, entry_date, hours, day_part, leave_type, notes, status, filer_role, filer_team, email_message_id)
-         VALUES ($1, $2, $3::date, $4, $5, $6, $7, $8, $9, $10, $11)
-         RETURNING id, user_upn, user_name, entry_date::text, hours, day_part, leave_type, notes, status, filer_role, filer_team, email_message_id`,
-        [
-          user_upn,
-          user_name,
-          dateFrom,
-          hours,
-          day_part,
-          leave_type,
-          notes,
-          initialStatus,
-          filerRole,
-          filerTeam,
-          ptoRootMessageId,
-        ],
-      );
-      savedRows = [r.rows[0]];
+      const insertedIds = insertedRows.map((row) => row.id);
+      if (approvedByPm) {
+        await client.query(
+          `UPDATE public.pto_entries
+           SET approved_by_pm = $1, pm_actioned_at = NOW()
+           WHERE id = ANY($2)`,
+          [approvedByPm, insertedIds],
+        );
+      }
+      if (needsExternal) {
+        externalTokenRecords = await createExternalApprovalTokens(
+          insertedRows[0],
+          getRequestBaseUrl(req),
+          client,
+        );
+        await client.query(
+          `UPDATE public.pto_entries
+           SET external_requested_at = NOW(), external_requested_by = $1,
+               external_request_recipients = $2
+           WHERE id = ANY($3)`,
+          [
+            req.userEmail,
+            externalTokenRecords.map((record) => record.email).join(', '),
+            insertedIds,
+          ],
+        );
+      }
+      await client.query('COMMIT');
+      savedRows = insertedRows;
+    } catch (txErr) {
+      await client.query('ROLLBACK');
+      throw txErr;
+    } finally {
+      client.release();
     }
 
     const savedRow = savedRows[0];
@@ -6811,8 +6852,11 @@ app.post('/api/pto', requireAuth, async (req, res) => {
     const durationLabel = maternityDaysLabel || `${fmtH(totalHours)} hrs`;
 
     // Send email (async, non-blocking to response):
-    //   - pending:  approval notification with PDF attached → to approvers, CC filer
-    //   - approved: auto-approve receipt with PDF attached  → to filer only
+    //   - pending:          approval request with PDF → to approvers
+    //   - approved:         receipt with PDF          → to the employee
+    //   - external_pending: notice with PDF           → to the employee, then
+    //                       approval links to the external approvers
+    // When filed for someone else, the employee and the filer are both told.
     if (BREVO_API_KEY && NOTIFY_FROM_EMAIL) {
       (async () => {
         try {
@@ -6859,12 +6903,15 @@ app.post('/api/pto', requireAuth, async (req, res) => {
             return `${day} ${month} ${year}, ${weekday}`;
           })();
 
+          const actorLabel = req.userName || req.userEmail;
+          const employeeName = user_name || user_upn;
+
           if (initialStatus === 'pending') {
             // Approval notification with PDF → approvers + CC filer
             const approverEmails = await getApproverEmails(
               filerRole,
               filerTeam,
-              req.userEmail,
+              user_upn,
             );
             if (approverEmails.length) {
               const dateLabel = fmtSubjectDateRange(
@@ -6887,7 +6934,11 @@ app.post('/api/pto', requireAuth, async (req, res) => {
                 from: `"${NOTIFY_FROM_NAME}" <${NOTIFY_FROM_EMAIL}>`,
                 messageId: generatedMsgId,
                 to: approverEmails.join(', '),
-                cc: mergeCC(req.userEmail, NOTIFY_CC_EMAIL),
+                cc: mergeCC(
+                  req.userEmail,
+                  onBehalf ? user_upn : '',
+                  NOTIFY_CC_EMAIL,
+                ),
                 subject: `LEAVE REQUEST \u2013 ${user_name || user_upn} \u2013 ${leave_type} Leave on ${dateLabel}`,
                 headers: {
                   'Thread-Topic': threadTopic,
@@ -6896,7 +6947,7 @@ app.post('/api/pto', requireAuth, async (req, res) => {
                     : {}),
                 },
                 html: `<p>Hi @Team,</p>
-<p><strong>${escapeEmailHtml(user_name || user_upn)}</strong> has filed a Leave Request and it needs your approval.</p>
+<p>${onBehalf ? `${escapeEmailHtml(actorLabel)} has filed a Leave Request for <strong>${escapeEmailHtml(employeeName)}</strong>` : `<strong>${escapeEmailHtml(employeeName)}</strong> has filed a Leave Request`} and it needs your approval.</p>
 <p style="font-family:sans-serif;font-size:13px;line-height:1.8">
   <strong>Leave Date:</strong> ${escapeEmailHtml(_fmtDateLabel)}<br>
   <strong>Leave Duration:</strong> ${durationLabel}<br>
@@ -6907,23 +6958,50 @@ app.post('/api/pto', requireAuth, async (req, res) => {
 <p>Please see the attached Leave Request form for reference.</p>
 <p>Thank you for your review.</p>
 <p style="color:#999;font-size:11px;">Automated message &mdash; TFS Hours Report. Please do not reply to this email.</p>`,
-                text: `Hi @Team,\n\n${user_name || user_upn} has filed a Leave Request and it needs your approval.\n\nLeave Date: ${_fmtDateLabel}\nLeave Duration: ${durationLabel}${buildPtoDayPartText(day_part)}\nLeave Type: ${leave_type}\nReason for Leave: ${notes || '—'}\n\nPlease see the attached Leave Request form for reference.\n\nThank you for your review.\n\n---\nAutomated message — TFS Hours Report. Please do not reply to this email.`,
+                text: `Hi @Team,\n\n${onBehalf ? `${actorLabel} has filed a Leave Request for ${employeeName}` : `${employeeName} has filed a Leave Request`} and it needs your approval.\n\nLeave Date: ${_fmtDateLabel}\nLeave Duration: ${durationLabel}${buildPtoDayPartText(day_part)}\nLeave Type: ${leave_type}\nReason for Leave: ${notes || '—'}\n\nPlease see the attached Leave Request form for reference.\n\nThank you for your review.\n\n---\nAutomated message — TFS Hours Report. Please do not reply to this email.`,
                 attachments: [pdfAttachment],
               });
             }
           } else {
-            // Auto-approved (admin or PTO_APPROVAL_ENABLED=false) → receipt to filer only
+            // Approved, or waiting on the external approver → tell the employee
             const dateLabel = fmtSubjectDateRange(
               dateFrom,
               isRange ? dateTo : dateFrom,
             );
+            const filedBy = onBehalf
+              ? `${actorLabel} filed this leave for you.`
+              : '';
+            const outcome = needsExternal
+              ? 'is awaiting external approval'
+              : onBehalf
+                ? 'has been approved'
+                : 'has been automatically approved';
+            const outcomeHtml = needsExternal
+              ? 'is <strong>awaiting external approval</strong>'
+              : onBehalf
+                ? 'has been <strong>approved</strong>'
+                : 'has been <strong>automatically approved</strong>';
+            const threadTopic = `LEAVE REQUEST \u2013 ${employeeName} \u2013 ${leave_type} Leave on ${dateLabel}`;
             await transporter.sendMail({
+              // The root of the thread that the external decision replies to
+              ...(needsExternal
+                ? {
+                    messageId: ptoRootMessageId,
+                    headers: {
+                      'Thread-Topic': threadTopic,
+                      'Thread-Index': buildThreadIndex(ptoRootThreadUuid),
+                    },
+                  }
+                : {}),
               from: `"${NOTIFY_FROM_NAME}" <${NOTIFY_FROM_EMAIL}>`,
-              to: req.userEmail,
-              cc: mergeCC(NOTIFY_CC_EMAIL),
-              subject: `PTO Approved \u2013 ${user_name || user_upn} \u2013 ${dateLabel}`,
+              to: onBehalf ? user_upn : req.userEmail,
+              cc: mergeCC(onBehalf ? req.userEmail : '', NOTIFY_CC_EMAIL),
+              subject: needsExternal
+                ? threadTopic
+                : `PTO Approved \u2013 ${employeeName} \u2013 ${dateLabel}`,
               html: `<p>Hi ${escapeEmailHtml(user_name || user_upn)},</p>
-<p>Your Leave Request for <strong>${escapeEmailHtml(_fmtDateLabel)}</strong> has been <strong>automatically approved</strong>.</p>
+${filedBy ? `<p>${escapeEmailHtml(filedBy)}</p>` : ''}
+<p>Your Leave Request for <strong>${escapeEmailHtml(_fmtDateLabel)}</strong> ${outcomeHtml}.</p>
 <p style="font-family:sans-serif;font-size:13px;line-height:1.8">
   <strong>Leave Duration:</strong> ${durationLabel}<br>
   ${buildPtoDayPartHtml(day_part)}
@@ -6932,9 +7010,17 @@ app.post('/api/pto', requireAuth, async (req, res) => {
 </p>
 <p>Please see the attached Leave Request form for your records.</p>
 <p style="color:#999;font-size:11px;">Automated message &mdash; TFS Hours Report. Please do not reply to this email.</p>`,
-              text: `Hi ${user_name || user_upn},\n\nYour Leave Request for ${_fmtDateLabel} has been automatically approved.\n\nLeave Duration: ${durationLabel}${buildPtoDayPartText(day_part)}\nLeave Type: ${leave_type}\nReason for Leave: ${notes || '—'}\n\n---\nAutomated message — TFS Hours Report. Please do not reply to this email.`,
+              text: `Hi ${user_name || user_upn},\n\n${filedBy ? `${filedBy}\n\n` : ''}Your Leave Request for ${_fmtDateLabel} ${outcome}.\n\nLeave Duration: ${durationLabel}${buildPtoDayPartText(day_part)}\nLeave Type: ${leave_type}\nReason for Leave: ${notes || '—'}\n\n---\nAutomated message — TFS Hours Report. Please do not reply to this email.`,
               attachments: [pdfAttachment],
             });
+            if (needsExternal) {
+              await sendSpecialExternalApprovalRequestEmail(
+                savedRow,
+                savedRows,
+                actorLabel,
+                externalTokenRecords,
+              );
+            }
           }
         } catch (emailErr) {
           console.error('PTO email error:', emailErr);
@@ -6953,6 +7039,32 @@ app.post('/api/pto', requireAuth, async (req, res) => {
     res.status(500).json({ ok: false, error: String(e?.message || e) });
   }
 });
+
+// ---------- PTO guarded writes ----------
+const PTO_STALE_ERROR =
+  'someone else already acted on this request; refresh and try again';
+
+/**
+ * Runs a write whose WHERE clause rechecks the status that was validated. Every
+ * expected row must still match, otherwise nothing changes and the caller gets
+ * a 409.
+ */
+async function writePtoRowsIfUnchanged(sql, params, expectedCount) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const r = await client.query(sql, params);
+    if (r.rows.length !== expectedCount)
+      throw makeHttpError(409, PTO_STALE_ERROR);
+    await client.query('COMMIT');
+    return r.rows;
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
 
 // ---------- PTO Batch Approval / Denial / Delete ----------
 // NOTE: these routes MUST remain above /api/pto/:id/approve|deny|DELETE so Express
@@ -7078,41 +7190,36 @@ app.patch(
           client.release();
         }
       } else if (transition.approvalStage === 'lead') {
-        const r = await pool.query(
+        updatedRows = await writePtoRowsIfUnchanged(
           `UPDATE public.pto_entries
            SET status = $1, approved_by_lead = $2, lead_actioned_at = NOW()
-           WHERE batch_id = $3
+           WHERE batch_id = $3 AND status = $4
            RETURNING id, user_upn, user_name, entry_date::text, hours, day_part, leave_type, notes,
                      status, filer_role, filer_team, email_message_id, batch_id`,
-          [transition.nextStatus, req.userEmail, batchId],
+          [transition.nextStatus, req.userEmail, batchId, entry.status],
+          batchRes.rows.length,
         );
-        updatedRows = r.rows;
       } else if (transition.approvalStage === 'final_pm') {
-        const r = await pool.query(
+        updatedRows = await writePtoRowsIfUnchanged(
           `UPDATE public.pto_entries
            SET status = $1, final_approved_by_pm = $2, final_pm_actioned_at = NOW()
-           WHERE batch_id = $3 AND status = 'pm_final_pending'
+           WHERE batch_id = $3 AND status = $4
            RETURNING id, user_upn, user_name, entry_date::text, hours, day_part, leave_type, notes,
                      status, filer_role, filer_team, email_message_id, batch_id,
                      final_approved_by_pm, final_pm_actioned_at`,
-          [transition.nextStatus, req.userEmail, batchId],
+          [transition.nextStatus, req.userEmail, batchId, entry.status],
+          batchRes.rows.length,
         );
-        if (r.rows.length !== batchRes.rows.length)
-          throw makeHttpError(
-            409,
-            'batch is no longer pending final PM approval',
-          );
-        updatedRows = r.rows;
       } else {
-        const r = await pool.query(
+        updatedRows = await writePtoRowsIfUnchanged(
           `UPDATE public.pto_entries
            SET status = $1, approved_by_pm = $2, pm_actioned_at = NOW()
-           WHERE batch_id = $3
+           WHERE batch_id = $3 AND status = $4
            RETURNING id, user_upn, user_name, entry_date::text, hours, day_part, leave_type, notes,
                      status, filer_role, filer_team, email_message_id, batch_id`,
-          [transition.nextStatus, req.userEmail, batchId],
+          [transition.nextStatus, req.userEmail, batchId, entry.status],
+          batchRes.rows.length,
         );
-        updatedRows = r.rows;
       }
 
       // Send one notification email covering the whole range (non-blocking)
@@ -7308,15 +7415,15 @@ app.patch(
       if (accessError)
         return res.status(403).json({ ok: false, error: accessError });
 
-      const r = await pool.query(
+      const updatedRows = await writePtoRowsIfUnchanged(
         `UPDATE public.pto_entries
          SET status = 'denied', denied_by = $1, denied_at = NOW(), denial_note = $2
-         WHERE batch_id = $3
+         WHERE batch_id = $3 AND status = $4
          RETURNING id, user_upn, user_name, entry_date::text, hours, day_part, leave_type, notes,
                    status, filer_role, filer_team, email_message_id, denied_by, denial_note, batch_id`,
-        [req.userEmail, denialNote, batchId],
+        [req.userEmail, denialNote, batchId, entry.status],
+        batchRes.rows.length,
       );
-      const updatedRows = r.rows;
 
       // One denial email covering the whole range (non-blocking)
       if (BREVO_API_KEY && NOTIFY_FROM_EMAIL) {
@@ -7370,7 +7477,9 @@ ${denialNote ? `<p><strong>Reason:</strong> ${escapeEmailHtml(denialNote)}</p>` 
 
       res.json({ ok: true, rows: updatedRows });
     } catch (e) {
-      res.status(500).json({ ok: false, error: String(e?.message || e) });
+      res
+        .status(e?.status || 500)
+        .json({ ok: false, error: String(e?.message || e) });
     }
   },
 );
@@ -7423,19 +7532,19 @@ app.patch(
       if (transition.error)
         return res.status(403).json({ ok: false, error: transition.error });
 
-      const r = await pool.query(
+      const updatedRows = await writePtoRowsIfUnchanged(
         `UPDATE public.pto_entries
          SET status = $1,
              external_received_at = NOW(),
              external_received_by = $2,
              external_received_note = $3
-         WHERE batch_id = $4
+         WHERE batch_id = $4 AND status = $5
          RETURNING id, user_upn, user_name, entry_date::text, hours, day_part, leave_type, notes,
                    status, filer_role, filer_team, email_message_id, batch_id,
                    external_received_at, external_received_by, external_received_note`,
-        [transition.nextStatus, req.userEmail, note, batchId],
+        [transition.nextStatus, req.userEmail, note, batchId, entry.status],
+        batchRes.rows.length,
       );
-      const updatedRows = r.rows;
 
       if (BREVO_API_KEY && NOTIFY_FROM_EMAIL) {
         (async () => {
@@ -7461,7 +7570,9 @@ app.patch(
 
       res.json({ ok: true, rows: updatedRows });
     } catch (e) {
-      res.status(500).json({ ok: false, error: String(e?.message || e) });
+      res
+        .status(e?.status || 500)
+        .json({ ok: false, error: String(e?.message || e) });
     }
   },
 );
@@ -7502,15 +7613,16 @@ app.patch('/api/pto/batch/:batchId/cancel', requireAuth, async (req, res) => {
 
     const entry = batchRes.rows[0];
 
-    const r = await pool.query(
+    // A batch may move forward (e.g. get approved) and still be cancellable
+    const updatedRows = await writePtoRowsIfUnchanged(
       `UPDATE public.pto_entries
        SET status = 'cancelled', cancelled_by = $1, cancelled_at = NOW(), cancel_note = $2
-       WHERE batch_id = $3
+       WHERE batch_id = $3 AND status NOT IN ('cancelled','denied')
        RETURNING id, user_upn, user_name, entry_date::text, hours, day_part, leave_type, notes,
                  status, filer_role, email_message_id, cancelled_by, cancel_note, batch_id`,
       [req.userEmail, cancelNote, batchId],
+      batchRes.rows.length,
     );
-    const updatedRows = r.rows;
 
     // One cancellation email covering the whole range (non-blocking)
     if (BREVO_API_KEY && NOTIFY_FROM_EMAIL) {
@@ -7565,7 +7677,9 @@ ${cancelNote ? `<p><strong>Reason:</strong> ${escapeEmailHtml(cancelNote)}</p>` 
 
     res.json({ ok: true, rows: updatedRows });
   } catch (e) {
-    res.status(500).json({ ok: false, error: String(e?.message || e) });
+    res
+      .status(e?.status || 500)
+      .json({ ok: false, error: String(e?.message || e) });
   }
 });
 
@@ -7574,41 +7688,37 @@ app.delete('/api/pto/batch/:batchId', requireAuth, async (req, res) => {
   if (!batchId)
     return res.status(400).json({ ok: false, error: 'invalid batchId' });
   try {
-    // Own-data roles: dev, qa — verify all batch rows belong to them
-    if (OWN_DATA_ROLES.has(req.userRole)) {
-      const ownerCheck = await pool.query(
-        `SELECT COUNT(*) AS total,
-                COUNT(*) FILTER (WHERE LOWER(COALESCE(user_upn,'')) = LOWER($2)) AS owned
-         FROM public.pto_entries WHERE batch_id = $1`,
-        [batchId, req.userEmail],
-      );
-      const { total, owned } = ownerCheck.rows[0];
-      if (Number(total) === 0)
-        return res.status(404).json({ ok: false, error: 'batch not found' });
-      if (Number(owned) !== Number(total))
-        return res.status(403).json({ ok: false, error: 'forbidden' });
-    }
-    // Only allow deletion when ALL rows are pending
-    const statusCheck = await pool.query(
-      `SELECT COUNT(*) AS total,
-              COUNT(*) FILTER (WHERE status = 'pending') AS pending_count
-       FROM public.pto_entries WHERE batch_id = $1`,
+    const check = await pool.query(
+      `SELECT status, user_upn FROM public.pto_entries WHERE batch_id = $1`,
       [batchId],
     );
-    const { total, pending_count } = statusCheck.rows[0];
-    if (Number(total) === 0)
+    const rows = check.rows;
+    if (!rows.length)
       return res.status(404).json({ ok: false, error: 'batch not found' });
-    if (Number(pending_count) !== Number(total))
-      return res
-        .status(400)
-        .json({ ok: false, error: 'only pending PTO batches can be deleted' });
+    // Everyone except PM and admin can delete only their own entries
+    if (req.userRole !== 'admin' && req.userRole !== 'pm') {
+      const me = normIdentity(req.userEmail);
+      if (rows.some((row) => normIdentity(row.user_upn) !== me))
+        return res.status(403).json({ ok: false, error: 'forbidden' });
+    }
+    if (rows.some((row) => !['cancelled', 'denied'].includes(row.status)))
+      return res.status(400).json({
+        ok: false,
+        error: 'only cancelled or denied PTO batches can be deleted',
+      });
 
-    await pool.query('DELETE FROM public.pto_entries WHERE batch_id = $1', [
-      batchId,
-    ]);
+    await writePtoRowsIfUnchanged(
+      `DELETE FROM public.pto_entries
+       WHERE batch_id = $1 AND status IN ('cancelled','denied')
+       RETURNING id`,
+      [batchId],
+      rows.length,
+    );
     res.json({ ok: true });
   } catch (e) {
-    res.status(500).json({ ok: false, error: String(e?.message || e) });
+    res
+      .status(e?.status || 500)
+      .json({ ok: false, error: String(e?.message || e) });
   }
 });
 
@@ -7695,8 +7805,6 @@ app.patch(
 );
 
 // ---------- PTO Approval / Denial ----------
-
-const SPECIAL_PTO_WORKFLOW_ROLES = new Set(['qa', 'lead', 'pm']);
 
 function hasSameKnownTeam(entry, actorTeam) {
   const actorTeamKey = normIdentity(actorTeam);
@@ -7911,6 +8019,8 @@ function getExternalReceivedTransition(entry, actor) {
       };
     if (!hasStrictSameTeam(entry, actor?.team))
       return { error: 'filer is not in your team' };
+    if (isPmFiledExternalPto(entry))
+      return { nextStatus: 'approved', notification: 'final_approved' };
     return {
       nextStatus: 'lead_approved',
       notification: 'final_internal_pending',
@@ -7927,6 +8037,8 @@ function getExternalReceivedTransition(entry, actor) {
       return { error: 'leads cannot action their own PTO' };
     if (!hasStrictSameTeam(entry, actor?.team))
       return { error: 'filer is not in your team' };
+    if (isPmFiledExternalPto(entry))
+      return { nextStatus: 'approved', notification: 'final_approved' };
     return {
       nextStatus: 'pm_final_pending',
       notification: 'final_internal_pending',
@@ -8112,19 +8224,19 @@ app.patch(
       if (transition.error)
         return res.status(403).json({ ok: false, error: transition.error });
 
-      const r = await pool.query(
+      const [updatedRow] = await writePtoRowsIfUnchanged(
         `UPDATE public.pto_entries
          SET status = $1,
              external_received_at = NOW(),
              external_received_by = $2,
              external_received_note = $3
-         WHERE id = $4
+         WHERE id = $4 AND status = $5
          RETURNING id, user_upn, user_name, entry_date::text, hours, day_part, leave_type, notes,
                    status, filer_role, filer_team, email_message_id,
                    external_received_at, external_received_by, external_received_note`,
-        [transition.nextStatus, req.userEmail, note, id],
+        [transition.nextStatus, req.userEmail, note, id, entry.status],
+        1,
       );
-      const updatedRow = r.rows[0];
 
       if (BREVO_API_KEY && NOTIFY_FROM_EMAIL) {
         (async () => {
@@ -8150,7 +8262,9 @@ app.patch(
 
       res.json({ ok: true, row: updatedRow });
     } catch (e) {
-      res.status(500).json({ ok: false, error: String(e?.message || e) });
+      res
+        .status(e?.status || 500)
+        .json({ ok: false, error: String(e?.message || e) });
     }
   },
 );
@@ -8269,42 +8383,37 @@ app.patch(
           client.release();
         }
       } else if (transition.approvalStage === 'lead') {
-        const r = await pool.query(
+        [updatedRow] = await writePtoRowsIfUnchanged(
           `UPDATE public.pto_entries
          SET status = $1, approved_by_lead = $2, lead_actioned_at = NOW()
-         WHERE id = $3
+         WHERE id = $3 AND status = $4
          RETURNING id, user_upn, user_name, entry_date::text, hours, day_part, leave_type, notes,
                    status, filer_role, filer_team, email_message_id`,
-          [transition.nextStatus, req.userEmail, id],
+          [transition.nextStatus, req.userEmail, id, entry.status],
+          1,
         );
-        updatedRow = r.rows[0];
       } else if (transition.approvalStage === 'final_pm') {
-        const r = await pool.query(
+        [updatedRow] = await writePtoRowsIfUnchanged(
           `UPDATE public.pto_entries
          SET status = $1, final_approved_by_pm = $2, final_pm_actioned_at = NOW()
-         WHERE id = $3 AND status = 'pm_final_pending'
+         WHERE id = $3 AND status = $4
          RETURNING id, user_upn, user_name, entry_date::text, hours, day_part, leave_type, notes,
                    status, filer_role, filer_team, email_message_id,
                    final_approved_by_pm, final_pm_actioned_at`,
-          [transition.nextStatus, req.userEmail, id],
+          [transition.nextStatus, req.userEmail, id, entry.status],
+          1,
         );
-        if (!r.rows[0])
-          throw makeHttpError(
-            409,
-            'entry is no longer pending final PM approval',
-          );
-        updatedRow = r.rows[0];
       } else {
         // Standard PM final approval
-        const r = await pool.query(
+        [updatedRow] = await writePtoRowsIfUnchanged(
           `UPDATE public.pto_entries
          SET status = $1, approved_by_pm = $2, pm_actioned_at = NOW()
-         WHERE id = $3
+         WHERE id = $3 AND status = $4
          RETURNING id, user_upn, user_name, entry_date::text, hours, day_part, leave_type, notes,
                    status, filer_role, filer_team, email_message_id`,
-          [transition.nextStatus, req.userEmail, id],
+          [transition.nextStatus, req.userEmail, id, entry.status],
+          1,
         );
-        updatedRow = r.rows[0];
       }
 
       // Send notification emails (non-blocking)
@@ -8490,15 +8599,15 @@ app.patch(
       if (accessError)
         return res.status(403).json({ ok: false, error: accessError });
 
-      const r = await pool.query(
+      const [updatedRow] = await writePtoRowsIfUnchanged(
         `UPDATE public.pto_entries
        SET status = 'denied', denied_by = $1, denied_at = NOW(), denial_note = $2
-       WHERE id = $3
+       WHERE id = $3 AND status = $4
        RETURNING id, user_upn, user_name, entry_date::text, hours, day_part, leave_type, notes,
                  status, filer_role, filer_team, email_message_id, denied_by, denial_note`,
-        [req.userEmail, denialNote, id],
+        [req.userEmail, denialNote, id, entry.status],
+        1,
       );
-      const updatedRow = r.rows[0];
 
       // Notify filer of denial; CC approvers (non-blocking)
       if (BREVO_API_KEY && NOTIFY_FROM_EMAIL) {
@@ -8548,7 +8657,9 @@ ${denialNote ? `<p><strong>Reason:</strong> ${escapeEmailHtml(denialNote)}</p>` 
 
       res.json({ ok: true, row: updatedRow });
     } catch (e) {
-      res.status(500).json({ ok: false, error: String(e?.message || e) });
+      res
+        .status(e?.status || 500)
+        .json({ ok: false, error: String(e?.message || e) });
     }
   },
 );
@@ -8588,15 +8699,15 @@ app.patch('/api/pto/:id/cancel', requireAuth, async (req, res) => {
         .status(cancelAccess.status)
         .json({ ok: false, error: cancelAccess.error });
 
-    const r = await pool.query(
+    const [updatedRow] = await writePtoRowsIfUnchanged(
       `UPDATE public.pto_entries
        SET status = 'cancelled', cancelled_by = $1, cancelled_at = NOW(), cancel_note = $2
-       WHERE id = $3
+       WHERE id = $3 AND status NOT IN ('cancelled','denied')
        RETURNING id, user_upn, user_name, entry_date::text, hours, day_part, leave_type, notes,
                  status, filer_role, email_message_id, cancelled_by, cancel_note`,
       [req.userEmail, cancelNote, id],
+      1,
     );
-    const updatedRow = r.rows[0];
 
     // Notify approvers of cancellation (non-blocking)
     if (BREVO_API_KEY && NOTIFY_FROM_EMAIL) {
@@ -8648,7 +8759,9 @@ ${cancelNote ? `<p><strong>Reason:</strong> ${escapeEmailHtml(cancelNote)}</p>` 
 
     res.json({ ok: true, row: updatedRow });
   } catch (e) {
-    res.status(500).json({ ok: false, error: String(e?.message || e) });
+    res
+      .status(e?.status || 500)
+      .json({ ok: false, error: String(e?.message || e) });
   }
 });
 
@@ -8658,39 +8771,38 @@ app.delete('/api/pto/:id', requireAuth, async (req, res) => {
   if (!id || id < 1)
     return res.status(400).json({ ok: false, error: 'invalid id' });
   try {
-    // Own-data roles: dev, qa — can only delete own PTO entries
-    if (OWN_DATA_ROLES.has(req.userRole)) {
-      const check = await pool.query(
-        `SELECT id FROM public.pto_entries WHERE id = $1
-         AND (LOWER(COALESCE(user_upn,'')) = LOWER($2) OR LOWER(COALESCE(user_name,'')) = LOWER($3))`,
-        [id, req.userEmail, req.userName || ''],
-      );
-      if (!check.rows.length)
-        return res.status(403).json({ ok: false, error: 'forbidden' });
-    }
-    // Only allow hard delete of cancelled or denied entries
-    const statusCheck = await pool.query(
-      `SELECT id, status FROM public.pto_entries WHERE id = $1`,
+    const check = await pool.query(
+      `SELECT status, user_upn FROM public.pto_entries WHERE id = $1`,
       [id],
     );
-    if (!statusCheck.rows.length)
-      return res.status(404).json({ ok: false, error: 'not found' });
-    const deletableStatuses = ['cancelled', 'denied'];
-    if (!deletableStatuses.includes(statusCheck.rows[0].status))
+    const row = check.rows[0];
+    if (!row) return res.status(404).json({ ok: false, error: 'not found' });
+    // Everyone except PM and admin can delete only their own entries
+    if (
+      req.userRole !== 'admin' &&
+      req.userRole !== 'pm' &&
+      normIdentity(row.user_upn) !== normIdentity(req.userEmail)
+    )
+      return res.status(403).json({ ok: false, error: 'forbidden' });
+    // Only allow hard delete of cancelled or denied entries
+    if (!['cancelled', 'denied'].includes(row.status))
       return res.status(400).json({
         ok: false,
         error: 'only cancelled or denied PTO entries can be deleted',
       });
 
-    const r = await pool.query(
-      'DELETE FROM public.pto_entries WHERE id = $1 RETURNING id',
+    await writePtoRowsIfUnchanged(
+      `DELETE FROM public.pto_entries
+       WHERE id = $1 AND status IN ('cancelled','denied')
+       RETURNING id`,
       [id],
+      1,
     );
-    if (!r.rows.length)
-      return res.status(404).json({ ok: false, error: 'not found' });
     res.json({ ok: true });
   } catch (e) {
-    res.status(500).json({ ok: false, error: String(e?.message || e) });
+    res
+      .status(e?.status || 500)
+      .json({ ok: false, error: String(e?.message || e) });
   }
 });
 
