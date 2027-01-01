@@ -198,3 +198,32 @@ test('only cancelled or denied leave can be deleted', { skip }, async () => {
     }
   }
 });
+
+test('the external approver gets the link even if other steps fail', { skip }, async () => {
+  const sent = [];
+  const failures = {
+    'employee notice fails': {
+      createMailTransporter: () => ({
+        sendMail: async (mail) => {
+          if (mail.to !== EXTERNAL) throw new Error('mail down');
+          sent.push(mail.to);
+        },
+      }),
+    },
+    'PDF fails': {
+      generatePtoPdf: async () => {
+        throw new Error('pdf broke');
+      },
+      createMailTransporter: () => ({
+        sendMail: async (mail) => void sent.push(mail.to),
+      }),
+    },
+  };
+  for (const [name, options] of Object.entries(failures)) {
+    sent.length = 0;
+    const app = await createApp({ ...options, console: { ...console, error() {} } });
+    const res = await app.file('spm', 'sqa');
+    assert.equal(res.statusCode, 201, name);
+    assert.deepEqual(sent, [EXTERNAL], name);
+  }
+});

@@ -7013,17 +7013,23 @@ ${filedBy ? `<p>${escapeEmailHtml(filedBy)}</p>` : ''}
               text: `Hi ${user_name || user_upn},\n\n${filedBy ? `${filedBy}\n\n` : ''}Your Leave Request for ${_fmtDateLabel} ${outcome}.\n\nLeave Duration: ${durationLabel}${buildPtoDayPartText(day_part)}\nLeave Type: ${leave_type}\nReason for Leave: ${notes || '—'}\n\n---\nAutomated message — TFS Hours Report. Please do not reply to this email.`,
               attachments: [pdfAttachment],
             });
-            if (needsExternal) {
-              await sendSpecialExternalApprovalRequestEmail(
-                savedRow,
-                savedRows,
-                actorLabel,
-                externalTokenRecords,
-              );
-            }
           }
         } catch (emailErr) {
           console.error('PTO email error:', emailErr);
+        }
+        // Sent on its own: the links cannot be recovered, so a failed PDF or
+        // employee notice must not stop them.
+        if (needsExternal) {
+          try {
+            await sendSpecialExternalApprovalRequestEmail(
+              savedRow,
+              savedRows,
+              req.userName || req.userEmail,
+              externalTokenRecords,
+            );
+          } catch (emailErr) {
+            console.error('PTO external approval request email error:', emailErr);
+          }
         }
       })();
     }
