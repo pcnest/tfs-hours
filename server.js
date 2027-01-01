@@ -6982,6 +6982,20 @@ app.post('/api/pto', requireAuth, async (req, res) => {
                 ? 'has been <strong>approved</strong>'
                 : 'has been <strong>automatically approved</strong>';
             const threadTopic = `LEAVE REQUEST \u2013 ${employeeName} \u2013 ${leave_type} Leave on ${dateLabel}`;
+            // A PM filing that is approved at once skips the approval email, so
+            // copy the same people: the team's leads and the extra CC list.
+            let approvalCc = [];
+            if (approvedByPm && initialStatus === 'approved') {
+              const leadEmails = ['dev', 'qa', 'lead'].includes(filerRole)
+                ? await getApproverEmails('dev', filerTeam, null)
+                : [];
+              approvalCc = [
+                ...leadEmails.filter(
+                  (email) => normIdentity(email) !== normIdentity(user_upn),
+                ),
+                ...EXTRA_CC_EMAILS,
+              ];
+            }
             await transporter.sendMail({
               // The root of the thread that the external decision replies to
               ...(needsExternal
@@ -6995,7 +7009,11 @@ app.post('/api/pto', requireAuth, async (req, res) => {
                 : {}),
               from: `"${NOTIFY_FROM_NAME}" <${NOTIFY_FROM_EMAIL}>`,
               to: onBehalf ? user_upn : req.userEmail,
-              cc: mergeCC(onBehalf ? req.userEmail : '', NOTIFY_CC_EMAIL),
+              cc: mergeCC(
+                onBehalf ? req.userEmail : '',
+                approvalCc,
+                NOTIFY_CC_EMAIL,
+              ),
               subject: needsExternal
                 ? threadTopic
                 : `PTO Approved \u2013 ${employeeName} \u2013 ${dateLabel}`,

@@ -26,7 +26,7 @@ test('PM filing for another employee counts as PM approval', { skip }, async () 
     assert.equal(row.approved_by_pm, email('pm'), employee);
     assert.equal(row.filer_role, employee === 'pm2' ? 'pm' : employee.replace(/^s/, ''));
     assert.deepEqual(recipients(app), [email(employee)]);
-    assert.deepEqual(app.mails[0].cc, [email('pm')]);
+    assert.equal(app.mails[0].cc[0], email('pm'));
     assert.match(app.mails[0].text, /Name pm filed this leave for you/);
   }
 });
@@ -225,5 +225,31 @@ test('the external approver gets the link even if other steps fail', { skip }, a
     const res = await app.file('spm', 'sqa');
     assert.equal(res.statusCode, 201, name);
     assert.deepEqual(sent, [EXTERNAL], name);
+  }
+});
+
+test('PM-filed approvals copy the team\'s leads and the extra CC list', { skip }, async () => {
+  const extra = 'hr@corp.test';
+  const leads = [email('lead'), email('lead2')];
+  const cases = [
+    ['dev', leads],
+    ['qa', leads],
+    ['lead', [email('lead2')]], // not the employee a second time
+    ['ts', []],
+    ['pm2', []],
+    ['sdev', [email('slead'), email('slead2')]],
+  ];
+  for (const [employee, expected] of cases) {
+    const app = await createApp({ EXTRA_CC_EMAILS: [extra] });
+    await app.file('pm', employee);
+    assert.deepEqual(app.mails[0].cc, [email('pm'), ...expected, extra], employee);
+  }
+});
+
+test('other filings do not copy the leads or the extra CC list', { skip }, async () => {
+  for (const [who, target] of [['admin', 'dev'], ['admin', 'admin']]) {
+    const app = await createApp({ EXTRA_CC_EMAILS: ['hr@corp.test'] });
+    await app.file(who, target);
+    assert.deepEqual(app.mails[0].cc, who === target ? [] : [email(who)]);
   }
 });
