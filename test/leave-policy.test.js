@@ -6,6 +6,8 @@ const {
   parseMaternityLeaveDays,
   maternityEndDate,
   creditedPtoHoursSql,
+  isOffshoreFiler,
+  splitBlockedPtoDates,
   validateEndEarly,
 } = require('../leave-policy');
 
@@ -38,6 +40,41 @@ test('credited hours SQL qualifies columns and scopes shared-off tables', () => 
     creditedPtoHoursSql('p', { includeTeamOff: false }),
     /team_off_entries/,
   );
+});
+
+test('credited hours can be reduced for every leave type', () => {
+  const sql = creditedPtoHoursSql('p', { allLeaveTypes: true });
+  assert.match(sql, /^LEAST\(p\.hours/);
+  assert.doesNotMatch(sql, /leave_type/);
+});
+
+test('offshore is decided by Member Location, then by email', () => {
+  assert.equal(
+    isOffshoreFiler({ memberLocation: ' offshore ', email: 'a@supplypro.com' }),
+    true,
+  );
+  assert.equal(
+    isOffshoreFiler({ memberLocation: 'US', email: 'a@example.com' }),
+    false,
+  );
+  assert.equal(isOffshoreFiler({ email: 'a@example.com' }), true);
+  assert.equal(isOffshoreFiler({ email: 'A@SupplyPro.com' }), false);
+});
+
+test('off days block only the PTO hours they leave no room for', () => {
+  const off = new Map([
+    ['2026-12-31', 8],
+    ['2026-12-23', 4],
+  ]);
+  const dates = ['2026-12-23', '2026-12-30', '2026-12-31'];
+  assert.deepEqual(splitBlockedPtoDates(dates, off, 8), {
+    allowed: ['2026-12-30'],
+    blocked: ['2026-12-23', '2026-12-31'],
+  });
+  assert.deepEqual(splitBlockedPtoDates(dates, off, 4), {
+    allowed: ['2026-12-23', '2026-12-30'],
+    blocked: ['2026-12-31'],
+  });
 });
 
 test('end early is limited to approved maternity leave and valid dates', () => {

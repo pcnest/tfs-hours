@@ -1549,6 +1549,48 @@
       backdrop-filter: blur(2px);
     }
 
+    dialog#ptoCreditModal {
+      border: none;
+      border-radius: var(--radius);
+      padding: 0;
+      max-width: 420px;
+      width: calc(100% - 32px);
+      box-shadow: var(--shadow);
+      background: white;
+    }
+
+    dialog#ptoCreditModal::backdrop {
+      background: rgba(16, 24, 24, 0.35);
+      backdrop-filter: blur(2px);
+    }
+
+    .pto-credit-form {
+      display: grid;
+      gap: 12px;
+      padding: 16px 20px;
+    }
+
+    .pto-credit-bar {
+      display: grid;
+      gap: 8px;
+      padding: 10px 14px;
+      border: 1px solid var(--stroke);
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.7);
+      font-size: 14px;
+    }
+
+    .pto-credit-bar summary {
+      cursor: pointer;
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    .pto-credit-history {
+      margin-top: 8px;
+      max-height: 320px;
+    }
+
     .pto-detail-body {
       display: grid;
       gap: 12px;
@@ -2639,6 +2681,25 @@
       <!-- Individual PTO -->
       <section class="panel pto-section">
         <h2 class="pto-section-title">Individual PTO</h2>
+        <div class="pto-credit-bar" id="ptoCreditBar" hidden>
+          <div id="ptoCreditSummary" aria-live="polite"></div>
+          <details id="ptoCreditHistory" hidden>
+            <summary>Usage history</summary>
+            <div class="pto-table-wrap pto-credit-history">
+              <table class="pto-table mobile-card-table">
+                <thead>
+                  <tr>
+                    <th>Date</th>
+                    <th>Entry</th>
+                    <th>Credits</th>
+                    <th>Balance</th>
+                  </tr>
+                </thead>
+                <tbody id="tbodyPtoCreditHistory"></tbody>
+              </table>
+            </div>
+          </details>
+        </div>
         <form id="formPto" class="pto-form" autocomplete="off">
           <div class="pto-form-row">
             <div class="field field-grow" id="pto_user_wrap">
@@ -2791,6 +2852,28 @@
         </div>
       </section>
 
+      <!-- PTO credits (PM and admin) -->
+      <section class="panel pto-section" id="ptoCreditAdmin" hidden>
+        <h2 class="pto-section-title">PTO Credits</h2>
+        <div class="pto-table-wrap">
+          <table class="pto-table mobile-card-table">
+            <thead>
+              <tr>
+                <th>User</th>
+                <th>Accrual Day</th>
+                <th>Balance</th>
+                <th>Booked</th>
+                <th>Available</th>
+                <th>Used This Year</th>
+                <th>Next Credit</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="tbodyPtoCreditUsers"></tbody>
+          </table>
+        </div>
+      </section>
+
     </div><!-- /tabPto -->
 
   </div>
@@ -2816,6 +2899,45 @@
         </tbody>
       </table>
     </div>
+  </dialog>
+
+  <dialog id="ptoCreditModal">
+    <div class="modal-header">
+      <h3 id="ptoCreditModalTitle">PTO Credits</h3>
+      <button type="button" class="modal-close" id="btnPtoCreditClose" aria-label="Close">&times;</button>
+    </div>
+    <form id="formPtoCreditAccount" class="pto-credit-form" autocomplete="off">
+      <div class="field">
+        <label for="pto_credit_day">Accrual day of the month (1-31)</label>
+        <input type="number" id="pto_credit_day" min="1" max="31" step="1" required />
+      </div>
+      <div class="field">
+        <label for="pto_credit_opening">Opening balance</label>
+        <input type="number" id="pto_credit_opening" min="0" max="15" step="0.5" required />
+      </div>
+      <div class="field">
+        <label for="pto_credit_opening_date">As of</label>
+        <input type="date" id="pto_credit_opening_date" required />
+      </div>
+      <div class="muted">Enter the balance at the end of that date. Do not subtract leave booked after it; that is
+        deducted automatically.</div>
+      <button type="submit">Save</button>
+    </form>
+    <form id="formPtoCreditAdjust" class="pto-credit-form" autocomplete="off">
+      <div class="field">
+        <label for="pto_credit_amount">Credits to add (use a minus sign to remove)</label>
+        <input type="number" id="pto_credit_amount" min="-15" max="15" step="0.5" required />
+      </div>
+      <div class="field">
+        <label for="pto_credit_effective">Effective date</label>
+        <input type="date" id="pto_credit_effective" required />
+      </div>
+      <div class="field">
+        <label for="pto_credit_reason">Reason</label>
+        <input type="text" id="pto_credit_reason" required />
+      </div>
+      <button type="submit">Add Adjustment</button>
+    </form>
   </dialog>
 
   <dialog id="ptoDetailModal">

@@ -8,7 +8,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const crypto = require('node:crypto');
 
-// PGlite is not a committed dependency, so these tests are optional.
+// These tests are skipped when dev dependencies are not installed.
 let PGlite = null;
 try {
   ({ PGlite } = require('@electric-sql/pglite'));
@@ -55,6 +55,8 @@ const SCHEMA = `
     external_requested_at timestamptz, external_requested_by text,
     external_request_recipients text, external_received_at timestamptz,
     external_received_by text, external_received_note text);
+  CREATE TABLE public.public_holidays (holiday_date date, hours numeric);
+  CREATE TABLE public.team_off_entries (entry_date date, hours numeric);
   CREATE TABLE public.pto_external_approval_tokens (
     token_hash text PRIMARY KEY, request_key text, pto_entry_id int,
     batch_id text, recipient_email text, expires_at timestamptz,
@@ -147,10 +149,12 @@ async function createApp(options = {}) {
     ...require(path.join(ROOT, 'leave-policy')),
     ...require(path.join(ROOT, 'missing-hours')),
     ...require(path.join(ROOT, 'pto-rules')),
+    ...require(path.join(ROOT, 'pto-credits')),
     requireAuth: 'auth',
     requireLeadOrPm: 'leadOrPm',
     externalPtoRateLimit: () => 'rateLimit',
     PTO_APPROVAL_ENABLED: true,
+    PTO_CREDITS_ENABLED: false,
     PTO_EXTERNAL_MANUAL_FALLBACK_VISIBLE: false,
     SPECIAL_PTO_WORKFLOW_TEAM: SPECIAL,
     SPECIAL_PTO_WORKFLOW_TEAM_KEY: SPECIAL.toLowerCase(),

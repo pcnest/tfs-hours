@@ -32,12 +32,22 @@ const {
   parseMaternityLeaveDays,
   maternityEndDate,
   creditedPtoHoursSql,
+  filterPtoDatesForFiler,
+  isOffshoreUser,
   validateEndEarly,
 } = require('./leave-policy');
 const {
   SPECIAL_PTO_WORKFLOW_ROLES,
   decidePtoFiling,
 } = require('./pto-rules');
+const {
+  CREDIT_CAP,
+  canActOnCredits,
+  loadCreditState,
+  insertWithCreditCheck,
+  saveCreditAccount,
+  addCreditAdjustment,
+} = require('./pto-credits');
 
 const app = express();
 app.use(express.json({ limit: '10mb' }));
@@ -118,6 +128,11 @@ const PTO_EXTERNAL_MANUAL_FALLBACK_VISIBLE = parseBooleanEnv(
 );
 const MATERNITY_LEAVE_CALENDAR_DAYS = parseMaternityLeaveDays(
   process.env.MATERNITY_LEAVE_CALENDAR_DAYS,
+);
+// Accrued PTO credits. Needs migrate-pto-credits.js to have been run.
+const PTO_CREDITS_ENABLED = parseBooleanEnv(
+  process.env.PTO_CREDITS_ENABLED,
+  false,
 );
 const EXTERNAL_PTO_RATE_LIMIT_MAX = 30;
 const EXTERNAL_PTO_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
@@ -5575,6 +5590,171 @@ function buildReplyThreadIndex(parentMsgId) {
   ]).toString('base64');
 }
 
+// ---------- PTO credits ----------
+const PTO_CREDIT_SUMMARY_FIELDS = [
+  'balance',
+  'reserved',
+  'available',
+  'usedThisYear',
+  'nextAccrualDate',
+];
+
+function ptoCreditSummary(state) {
+  if (!state) return { tracked: false };
+  const summary = { tracked: true, account: state.account };
+  for (const key of PTO_CREDIT_SUMMARY_FIELDS) summary[key] = state[key];
+  return summary;
+}
+
+/** Loads the person a PM or admin is about to change; sends the error itself. */
+async function findEditablePtoCreditUser(req, res) {
+  if (!PTO_CREDITS_ENABLED) {
+    res.status(404).json({ ok: false, error: 'PTO credits are not enabled' });
+    return null;
+  }
+  const resolved = await resolveRegisteredPtoUser('', req.params.email);
+  if (resolved.error) {
+    res.status(404).json({ ok: false, error: resolved.error });
+    return null;
+  }
+  if (!canActOnCredits(req.userRole, req.userEmail, resolved.user.email)) {
+    res.status(403).json({
+      ok: false,
+      error: 'another PM or an admin has to change your own PTO credits',
+    });
+    return null;
+  }
+  return resolved.user;
+}
+
+app.get('/api/pto-credits', requireAuth, async (req, res) => {
+  if (!PTO_CREDITS_ENABLED) return res.json({ ok: true, enabled: false });
+  try {
+    const requested = normText(req.query.userUpn);
+    let user = {
+      email: req.userEmail,
+      name: req.userName || req.userEmail,
+    };
+    if (requested && normIdentity(requested) !== normIdentity(req.userEmail)) {
+      if (!REPORT_BROAD_ROLES.has(req.userRole))
+        return res.status(403).json({ ok: false, error: 'forbidden' });
+      const resolved = await resolveRegisteredPtoUser(requested, requested);
+      if (resolved.error)
+        return res.status(404).json({ ok: false, error: resolved.error });
+      user = { email: resolved.user.email, name: resolved.user.name };
+    }
+    const state = await loadCreditState(pool, user.email, currentReportYmd());
+    res.json({
+      ok: true,
+      enabled: true,
+      cap: CREDIT_CAP,
+      user,
+      ...ptoCreditSummary(state),
+      ledger: state ? state.ledger : [],
+    });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e?.message || e) });
+  }
+});
+
+app.get(
+  '/api/pto-credits/all',
+  requireAuth,
+  requireManagerOrAbove,
+  async (req, res) => {
+    if (!PTO_CREDITS_ENABLED) return res.json({ ok: true, enabled: false });
+    try {
+      const today = currentReportYmd();
+      const r = await pool.query(
+        `SELECT email, COALESCE(NULLIF(name, ''), email) AS name
+         FROM public.users
+         WHERE email LIKE '%@%'
+         ORDER BY COALESCE(NULLIF(name, ''), email) ASC, email ASC`,
+      );
+      // Loaded together: one at a time is slow against a remote database
+      const users = await Promise.all(
+        r.rows.map(async ({ email, name }) => {
+          const state = await loadCreditState(pool, email, today);
+          return {
+            email,
+            name,
+            offshore: state
+              ? true
+              : await isOffshoreUser(pool, { email, name }),
+            canEdit: canActOnCredits(req.userRole, req.userEmail, email),
+            ...ptoCreditSummary(state),
+          };
+        }),
+      );
+      res.json({ ok: true, enabled: true, today, cap: CREDIT_CAP, users });
+    } catch (e) {
+      res.status(500).json({ ok: false, error: String(e?.message || e) });
+    }
+  },
+);
+
+app.put(
+  '/api/pto-credits/:email',
+  requireAuth,
+  requireManagerOrAbove,
+  async (req, res) => {
+    try {
+      const user = await findEditablePtoCreditUser(req, res);
+      if (!user) return;
+      if (!(await isOffshoreUser(pool, user)))
+        return res.status(400).json({
+          ok: false,
+          error: 'PTO credits are tracked for the offshore team only',
+        });
+      const result = await saveCreditAccount(pool, {
+        email: user.email,
+        accrualDay: req.body?.accrual_day,
+        openingBalance: req.body?.opening_balance,
+        openingDate: validateDateStr(req.body?.opening_date),
+        actorEmail: req.userEmail,
+        today: currentReportYmd(),
+      });
+      if (result.error)
+        return res.status(400).json({ ok: false, error: result.error });
+      res.json({ ok: true, account: result.account });
+    } catch (e) {
+      res.status(500).json({ ok: false, error: String(e?.message || e) });
+    }
+  },
+);
+
+app.post(
+  '/api/pto-credits/:email/adjustments',
+  requireAuth,
+  requireManagerOrAbove,
+  async (req, res) => {
+    try {
+      const user = await findEditablePtoCreditUser(req, res);
+      if (!user) return;
+      const rawDate = normText(req.body?.effective_date);
+      const effectiveDate = rawDate ? validateDateStr(rawDate) : null;
+      if (rawDate && !effectiveDate)
+        return res.status(400).json({
+          ok: false,
+          error: 'effective_date must be YYYY-MM-DD',
+        });
+      const result = await addCreditAdjustment(pool, {
+        email: user.email,
+        amount: req.body?.amount,
+        reason: normText(req.body?.reason),
+        effectiveDate,
+        actorEmail: req.userEmail,
+        today: currentReportYmd(),
+      });
+      if (result.error)
+        return res.status(400).json({ ok: false, error: result.error });
+      res.status(201).json({ ok: true });
+    } catch (e) {
+      res.status(500).json({ ok: false, error: String(e?.message || e) });
+    }
+  },
+);
+
 // ---------- Individual PTO ----------
 const VALID_LEAVE_TYPES = new Set([
   'Personal',
@@ -5603,7 +5783,11 @@ app.get('/api/pto', requireAuth, async (req, res) => {
            p.denied_by, p.denied_at, p.denial_note, p.batch_id,
            p.cancelled_by, p.cancelled_at, p.cancel_note,
            p.external_requested_at, p.external_requested_by, p.external_request_recipients,
-           p.external_received_at, p.external_received_by, p.external_received_note
+           p.external_received_at, p.external_received_by, p.external_received_note${
+             PTO_CREDITS_ENABLED
+               ? ', p.credit_override_by, p.credit_override_reason'
+               : ''
+           }
     FROM public.pto_entries p
     LEFT JOIN public.users u ON LOWER(u.email) = LOWER(p.user_upn)`;
 
@@ -5628,7 +5812,10 @@ app.get('/api/pto', requireAuth, async (req, res) => {
         `${SELECT} ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY entry_date ASC, user_name ASC`,
         params,
       );
-      return res.json({ ok: true, rows: r.rows });
+      return res.json({
+        ok: true,
+        rows: await withCreditOverrideInfo(r.rows),
+      });
     }
 
     // Lead: own entries UNION team's visible dev/qa entries and special-team lead PTO.
@@ -5686,7 +5873,10 @@ app.get('/api/pto', requireAuth, async (req, res) => {
           `${SELECT} WHERE ${actionableTeamClause} ${dateClause} ORDER BY entry_date ASC, user_name ASC`,
           params,
         );
-        return res.json({ ok: true, rows: r.rows });
+        return res.json({
+          ok: true,
+          rows: await withCreditOverrideInfo(r.rows),
+        });
       }
 
       params.push(req.userEmail);
@@ -5698,7 +5888,10 @@ app.get('/api/pto', requireAuth, async (req, res) => {
          ORDER BY entry_date ASC, user_name ASC`,
         params,
       );
-      return res.json({ ok: true, rows: r.rows });
+      return res.json({
+        ok: true,
+        rows: await withCreditOverrideInfo(r.rows),
+      });
     }
 
     // PM and admin: full access with optional filters
@@ -5742,11 +5935,28 @@ app.get('/api/pto', requireAuth, async (req, res) => {
         return !internalError || !externalTransition.error;
       });
     }
-    res.json({ ok: true, rows });
+    res.json({ ok: true, rows: await withCreditOverrideInfo(rows) });
   } catch (e) {
     res.status(500).json({ ok: false, error: String(e?.message || e) });
   }
 });
+
+/** Approvers see that a request went over the person's credits, and by how much. */
+async function withCreditOverrideInfo(rows) {
+  if (!PTO_CREDITS_ENABLED) return rows;
+  const today = currentReportYmd();
+  const availableByUser = new Map();
+  for (const row of rows) {
+    if (!row.credit_override_by) continue;
+    const key = normIdentity(row.user_upn);
+    if (!availableByUser.has(key)) {
+      const state = await loadCreditState(pool, key, today);
+      availableByUser.set(key, state ? state.available : null);
+    }
+    row.credit_available = availableByUser.get(key);
+  }
+  return rows;
+}
 
 // Max working days allowed per date-range PTO submission
 const PTO_MAX_WORKING_DAYS = 15;
@@ -6693,7 +6903,8 @@ app.post('/api/pto', requireAuth, async (req, res) => {
 
   // Maternity is always stored as a batch so it can be ended early
   const isRange = isMaternity || dateTo !== dateFrom;
-  const weekdays = isRange ? weekdaysInRange(dateFrom, dateTo) : [dateFrom];
+  let weekdays = isRange ? weekdaysInRange(dateFrom, dateTo) : [dateFrom];
+  let skippedDates = [];
   const day_part = requiresPtoDayPart(hours) ? validatedDayPart : null;
 
   if (weekdays.length === 0)
@@ -6751,6 +6962,27 @@ app.post('/api/pto', requireAuth, async (req, res) => {
       ? `<${ptoRootThreadUuid}@tfs-hours>`
       : null;
 
+    // Offshore filers cannot file over a work holiday or team-off day. Maternity
+    // is a fixed calendar span, so it keeps those rows and they are netted later.
+    if (!isMaternity) {
+      const filtered = await filterPtoDatesForFiler(pool, {
+        email: user_upn,
+        name: user_name,
+        dates: weekdays,
+        hours,
+      });
+      weekdays = filtered.allowed;
+      skippedDates = filtered.blocked;
+      if (!weekdays.length) {
+        return res.status(400).json({
+          ok: false,
+          error: `PTO of ${hours} hrs cannot be filed on a work holiday or team off day: ${skippedDates.join(', ')}`,
+        });
+      }
+    }
+    const labelFrom = skippedDates.length ? weekdays[0] : dateFrom;
+    const labelTo = skippedDates.length ? weekdays[weekdays.length - 1] : dateTo;
+
     // Maternity leave may not overlap any other active leave, in either order
     const overlapRes = await pool.query(
       `SELECT entry_date::text AS entry_date, leave_type
@@ -6781,9 +7013,12 @@ app.post('/api/pto', requireAuth, async (req, res) => {
     // together. A single day has batch_id = NULL.
     let savedRows;
     let externalTokenRecords = [];
+    let credits = null;
+    const overrideReason = normText(req.body?.override_reason);
+
+    // All rows go in one transaction; a single date has batch_id = NULL
     const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
+    const insertRows = async () => {
       const insertedRows = [];
       for (const d of weekdays) {
         const r = await client.query(
@@ -6808,7 +7043,37 @@ app.post('/api/pto', requireAuth, async (req, res) => {
         );
         insertedRows.push(r.rows[0]);
       }
-      const insertedIds = insertedRows.map((row) => row.id);
+      return insertedRows;
+    };
+    try {
+      await client.query('BEGIN');
+      if (PTO_CREDITS_ENABLED) {
+        const checked = await insertWithCreditCheck(
+          client,
+          {
+            email: user_upn,
+            leaveType: leave_type,
+            dates: weekdays,
+            hours,
+            dayPart: day_part,
+            today: currentReportYmd(),
+            actorEmail: req.userEmail,
+            privileged: canActOnCredits(req.userRole, req.userEmail, user_upn),
+            overrideReason,
+          },
+          insertRows,
+        );
+        if (checked.error) {
+          await client.query('ROLLBACK');
+          return res
+            .status(checked.error.status)
+            .json({ ok: false, ...checked.error.body });
+        }
+        ({ rows: savedRows, credits } = checked);
+      } else {
+        savedRows = await insertRows();
+      }
+      const insertedIds = savedRows.map((row) => row.id);
       if (approvedByPm) {
         await client.query(
           `UPDATE public.pto_entries
@@ -6819,7 +7084,7 @@ app.post('/api/pto', requireAuth, async (req, res) => {
       }
       if (needsExternal) {
         externalTokenRecords = await createExternalApprovalTokens(
-          insertedRows[0],
+          savedRows[0],
           getRequestBaseUrl(req),
           client,
         );
@@ -6836,7 +7101,6 @@ app.post('/api/pto', requireAuth, async (req, res) => {
         );
       }
       await client.query('COMMIT');
-      savedRows = insertedRows;
     } catch (txErr) {
       await client.query('ROLLBACK');
       throw txErr;
@@ -6844,6 +7108,9 @@ app.post('/api/pto', requireAuth, async (req, res) => {
       client.release();
     }
 
+    const creditOverrideNote = credits?.overridden
+      ? `Filed over the available PTO credits (balance after: ${credits.available}). Reason: ${overrideReason}`
+      : '';
     const savedRow = savedRows[0];
     const totalHours = hours * savedRows.length;
     const maternityDaysLabel = isMaternity
@@ -6863,8 +7130,8 @@ app.post('/api/pto', requireAuth, async (req, res) => {
           const submittedAt = new Date().toUTCString();
           const pdfBuf = await generatePtoPdf({
             userName: user_name || user_upn,
-            entryDate: dateFrom,
-            entryDateTo: isRange ? dateTo : null,
+            entryDate: labelFrom,
+            entryDateTo: isRange ? labelTo : null,
             totalDays: savedRows.length,
             daysLabel: maternityDaysLabel,
             hours,
@@ -6883,8 +7150,8 @@ app.post('/api/pto', requireAuth, async (req, res) => {
           // Human-readable date label for email body
           const _fmtDateLabel = (() => {
             if (isRange) {
-              const f = new Date(dateFrom + 'T00:00:00');
-              const t = new Date(dateTo + 'T00:00:00');
+              const f = new Date(labelFrom + 'T00:00:00');
+              const t = new Date(labelTo + 'T00:00:00');
               const fmtShort = (d) =>
                 d.toLocaleDateString('en-US', {
                   month: 'short',
@@ -6915,8 +7182,8 @@ app.post('/api/pto', requireAuth, async (req, res) => {
             );
             if (approverEmails.length) {
               const dateLabel = fmtSubjectDateRange(
-                dateFrom,
-                isRange ? dateTo : dateFrom,
+                labelFrom,
+                isRange ? labelTo : labelFrom,
               );
               // Use the stored root Message-ID so later approval/denial emails can reply-thread.
               // (Brevo rewrites Message-Id on delivery, but Thread-Topic/Thread-Index are preserved.)
@@ -6955,18 +7222,19 @@ app.post('/api/pto', requireAuth, async (req, res) => {
   <strong>Leave Type:</strong> ${escapeEmailHtml(leave_type)}<br>
   <strong>Reason for Leave:</strong> ${escapeEmailHtml(notes || '—')}
 </p>
+${creditOverrideNote ? `<p><strong>${escapeEmailHtml(creditOverrideNote)}</strong></p>` : ''}
 <p>Please see the attached Leave Request form for reference.</p>
 <p>Thank you for your review.</p>
 <p style="color:#999;font-size:11px;">Automated message &mdash; TFS Hours Report. Please do not reply to this email.</p>`,
-                text: `Hi @Team,\n\n${onBehalf ? `${actorLabel} has filed a Leave Request for ${employeeName}` : `${employeeName} has filed a Leave Request`} and it needs your approval.\n\nLeave Date: ${_fmtDateLabel}\nLeave Duration: ${durationLabel}${buildPtoDayPartText(day_part)}\nLeave Type: ${leave_type}\nReason for Leave: ${notes || '—'}\n\nPlease see the attached Leave Request form for reference.\n\nThank you for your review.\n\n---\nAutomated message — TFS Hours Report. Please do not reply to this email.`,
+                text: `Hi @Team,\n\n${onBehalf ? `${actorLabel} has filed a Leave Request for ${employeeName}` : `${employeeName} has filed a Leave Request`} and it needs your approval.\n\nLeave Date: ${_fmtDateLabel}\nLeave Duration: ${durationLabel}${buildPtoDayPartText(day_part)}\nLeave Type: ${leave_type}\nReason for Leave: ${notes || '—'}${creditOverrideNote ? `\n${creditOverrideNote}` : ''}\n\nPlease see the attached Leave Request form for reference.\n\nThank you for your review.\n\n---\nAutomated message — TFS Hours Report. Please do not reply to this email.`,
                 attachments: [pdfAttachment],
               });
             }
           } else {
             // Approved, or waiting on the external approver → tell the employee
             const dateLabel = fmtSubjectDateRange(
-              dateFrom,
-              isRange ? dateTo : dateFrom,
+              labelFrom,
+              isRange ? labelTo : labelFrom,
             );
             const filedBy = onBehalf
               ? `${actorLabel} filed this leave for you.`
@@ -7026,9 +7294,10 @@ ${filedBy ? `<p>${escapeEmailHtml(filedBy)}</p>` : ''}
   <strong>Leave Type:</strong> ${escapeEmailHtml(leave_type)}<br>
   <strong>Reason for Leave:</strong> ${escapeEmailHtml(notes || '—')}
 </p>
+${creditOverrideNote ? `<p><strong>${escapeEmailHtml(creditOverrideNote)}</strong></p>` : ''}
 <p>Please see the attached Leave Request form for your records.</p>
 <p style="color:#999;font-size:11px;">Automated message &mdash; TFS Hours Report. Please do not reply to this email.</p>`,
-              text: `Hi ${user_name || user_upn},\n\n${filedBy ? `${filedBy}\n\n` : ''}Your Leave Request for ${_fmtDateLabel} ${outcome}.\n\nLeave Duration: ${durationLabel}${buildPtoDayPartText(day_part)}\nLeave Type: ${leave_type}\nReason for Leave: ${notes || '—'}\n\n---\nAutomated message — TFS Hours Report. Please do not reply to this email.`,
+              text: `Hi ${user_name || user_upn},\n\n${filedBy ? `${filedBy}\n\n` : ''}Your Leave Request for ${_fmtDateLabel} ${outcome}.\n\nLeave Duration: ${durationLabel}${buildPtoDayPartText(day_part)}\nLeave Type: ${leave_type}\nReason for Leave: ${notes || '—'}${creditOverrideNote ? `\n${creditOverrideNote}` : ''}\n\n---\nAutomated message — TFS Hours Report. Please do not reply to this email.`,
               attachments: [pdfAttachment],
             });
           }
@@ -7057,6 +7326,8 @@ ${filedBy ? `<p>${escapeEmailHtml(filedBy)}</p>` : ''}
       row: savedRow,
       rows: savedRows,
       batchId,
+      skippedDates,
+      credits,
       submissionStatus: savedRow.status || initialStatus,
     });
   } catch (e) {

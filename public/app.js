@@ -878,6 +878,7 @@ function switchTab(name) {
     syncPtoViewButtons();
     updatePtoListControlVisibility();
     loadPtoEntries();
+    refreshPtoCredits();
     // Apply role-based visibility each time the tab opens
     const role = window.CURRENT_USER?.role;
     const isPrivileged = role === 'admin' || role === 'pm';
@@ -1111,6 +1112,7 @@ qs('formWorkHoliday')?.addEventListener('submit', async (e) => {
     syncWorkHolidayFormFields();
     await loadWorkHolidays();
     await refreshPtoCalendarIfVisible();
+    await refreshPtoCredits();
   } catch (err) {
     alert(`Error: ${err.message}`);
   }
@@ -1326,6 +1328,7 @@ function ptoItemStatusNotes(item, todayYmd) {
   const notes = [];
   if (isOverduePendingPto(item, todayYmd)) notes.push('Overdue - awaiting approval.');
   if (item.statusNote) notes.push(item.statusNote);
+  if (item.creditNote) notes.push(item.creditNote);
   return notes;
 }
 
@@ -1615,6 +1618,7 @@ function normalizePtoItems(rows) {
         leaveType: first.leave_type || '',
         notes: first.notes || '',
         statusNote: first.denial_note || first.cancel_note || '',
+        creditNote: ptoCreditNote(first),
       };
     }
 
@@ -1637,6 +1641,7 @@ function normalizePtoItems(rows) {
       leaveType: r.leave_type || '',
       notes: r.notes || '',
       statusNote: r.denial_note || r.cancel_note || '',
+      creditNote: ptoCreditNote(r),
     };
   });
 }
@@ -1820,6 +1825,7 @@ function renderPtoItemRow(item, context, extraAttrs = '') {
     statusNotes.push('Overdue - awaiting approval.');
   }
   if (item.statusNote) statusNotes.push(item.statusNote);
+  if (item.creditNote) statusNotes.push(item.creditNote);
   const statusNoteHtml = statusNotes.length
     ? statusNotes
         .map(
@@ -2155,6 +2161,7 @@ async function ptoAction(id, batchId, action) {
       return false;
     }
     await loadPtoEntries();
+    refreshPtoCredits(); // not awaited, so the detail modal closes at once
     return true;
   } catch (err) {
     alert(`Error: ${err.message}`);
@@ -2300,12 +2307,9 @@ qs('formPto')?.addEventListener('submit', async (e) => {
           leave_type,
           notes,
         };
-    const r = await apiFetch('/api/pto', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    const j = await r.json().catch(() => ({}));
+    const filed = await postPto(body);
+    if (!filed) return;
+    const { r, j } = filed;
     if (!r.ok || !j.ok) {
       alert(`Error: ${j.error || r.status}`);
       return;
@@ -2329,14 +2333,292 @@ qs('formPto')?.addEventListener('submit', async (e) => {
       submissionStatus === 'approved'
         ? `submitted${rangeMsg} and approved.`
         : `submitted${rangeMsg} and pending approval.`;
-    alert(`PTO ${statusMsg}`);
+    const skippedMsg = j.skippedDates?.length
+      ? `\nSkipped (work holiday or team off): ${j.skippedDates.join(', ')}`
+      : '';
+    const creditMsg = j.credits
+      ? `\nPTO credits used: ${fmtCredits(j.credits.cost)}. Available now: ${fmtCredits(j.credits.available)}.`
+      : '';
+    alert(`PTO ${statusMsg}${skippedMsg}${creditMsg}`);
     await loadPtoEntries();
+    await refreshPtoCredits();
   } catch (err) {
     alert(`Error: ${err.message}`);
   }
 });
 
 syncPtoDayPartVisibility();
+
+// -------- PTO credits --------
+let PTO_CREDIT_USERS = [];
+let PTO_CREDIT_EDIT_EMAIL = '';
+let PTO_CREDIT_REQUEST = 0;
+
+function fmtCredits(n) {
+  return String(Number(Number(n || 0).toFixed(2)));
+}
+
+function ptoCreditNote(row) {
+  if (!row.credit_override_by) return '';
+  const available =
+    row.credit_available == null
+      ? ''
+      : ` (available now ${fmtCredits(row.credit_available)})`;
+  return `Over PTO credits${available}: ${row.credit_override_reason || ''}`;
+}
+
+/** Sends the request; PM and admin may resend a short one with a reason. */
+async function postPto(body) {
+  const send = async (payload) => {
+    const r = await apiFetch('/api/pto', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return { r, j: await r.json().catch(() => ({})) };
+  };
+  const first = await send(body);
+  if (first.j.code !== 'insufficient_credits' || !first.j.canOverride)
+    return first;
+  const reason = window.prompt(
+    `${first.j.error}.\n\nTo file it anyway, enter a reason:`,
+  );
+  if (!reason?.trim()) return null;
+  return send({ ...body, override_reason: reason.trim() });
+}
+
+function isPtoCreditManager() {
+  const role = window.CURRENT_USER?.role;
+  return role === 'admin' || role === 'pm';
+}
+
+async function refreshPtoCredits() {
+  await Promise.all([loadPtoCredits(), loadPtoCreditUsers()]);
+}
+
+/** Balance and history of the person in the PTO form, or your own. */
+async function loadPtoCredits() {
+  const bar = qs('ptoCreditBar');
+  const summary = qs('ptoCreditSummary');
+  const history = qs('ptoCreditHistory');
+  if (!bar || !summary || !history) return;
+  const request = ++PTO_CREDIT_REQUEST;
+
+  const typed = isPtoCreditManager() ? qs('pto_user')?.value.trim() || '' : '';
+  const params = new URLSearchParams();
+  if (typed) {
+    await loadPtoUsers();
+    const match = PTO_USERS_CACHE.find(
+      (u) =>
+        u.upn?.toLowerCase() === typed.toLowerCase() ||
+        u.name?.toLowerCase() === typed.toLowerCase(),
+    );
+    params.set('userUpn', match?.upn || typed);
+  }
+
+  try {
+    const r = await apiFetch(`/api/pto-credits?${params.toString()}`);
+    const j = await r.json().catch(() => ({}));
+    if (request !== PTO_CREDIT_REQUEST) return;
+    if (!r.ok || !j.ok || !j.enabled) {
+      bar.hidden = true;
+      return;
+    }
+    bar.hidden = false;
+    history.hidden = !j.tracked;
+    summary.innerHTML = renderPtoCreditSummary(j);
+    qs('tbodyPtoCreditHistory').innerHTML = renderPtoCreditHistory(j.ledger);
+  } catch {
+    if (request === PTO_CREDIT_REQUEST) bar.hidden = true;
+  }
+}
+
+function renderPtoCreditSummary(data) {
+  const name = `<strong>${escapeHtml(data.user.name)}</strong>`;
+  if (!data.tracked) return `${name}: PTO credits are not tracked.`;
+  const parts = [
+    `<strong>${fmtCredits(data.available)}</strong> credit(s) available`,
+    `${fmtCredits(data.reserved)} booked ahead`,
+    `${fmtCredits(data.usedThisYear)} used this year`,
+    `next credit ${escapeHtml(data.nextAccrualDate)}`,
+  ];
+  const capNote =
+    data.balance >= data.cap
+      ? ` <span class="muted">At the ${data.cap}-credit maximum: the next credit is lost unless leave is taken first.</span>`
+      : '';
+  return `${name}: ${parts.join(' &middot; ')}.${capNote}`;
+}
+
+function ptoCreditEntryLabel(line) {
+  if (line.type === 'opening') return 'Opening balance';
+  if (line.type === 'accrual')
+    return line.lost ? 'Monthly credit (lost: at maximum)' : 'Monthly credit';
+  if (line.type === 'adjustment') {
+    const capped = line.lost ? `, ${fmtCredits(line.lost)} lost at maximum` : '';
+    return `Adjustment by ${line.createdBy}: ${line.reason}${capped}`;
+  }
+  const notes = [];
+  if (line.reserved) notes.push('booked');
+  if (line.status && line.status !== 'approved')
+    notes.push(PTO_STATUS_LABELS[line.status] || line.status);
+  return `${line.leaveType} leave${notes.length ? ` (${notes.join(', ')})` : ''}`;
+}
+
+function renderPtoCreditHistory(ledger) {
+  // Newest first
+  return [...(ledger || [])]
+    .reverse()
+    .map((line) => {
+      const sign = line.type !== 'opening' && line.amount > 0 ? '+' : '';
+      return `<tr>
+        <td data-label="Date">${escapeHtml(line.date)}</td>
+        <td data-label="Entry">${escapeHtml(ptoCreditEntryLabel(line))}</td>
+        <td data-label="Credits">${sign}${fmtCredits(line.amount)}</td>
+        <td data-label="Balance">${fmtCredits(line.balance)}</td>
+      </tr>`;
+    })
+    .join('');
+}
+
+async function loadPtoCreditUsers() {
+  const panel = qs('ptoCreditAdmin');
+  const tbody = qs('tbodyPtoCreditUsers');
+  if (!panel || !tbody) return;
+  if (!isPtoCreditManager()) {
+    panel.hidden = true;
+    return;
+  }
+  try {
+    const r = await apiFetch('/api/pto-credits/all');
+    const j = await r.json().catch(() => ({}));
+    if (r.ok && j.ok && !j.enabled) {
+      panel.hidden = true;
+      return;
+    }
+    panel.hidden = false;
+    if (!r.ok || !j.ok) {
+      tbody.innerHTML = `<tr><td colspan="8" class="muted">Failed to load.</td></tr>`;
+      return;
+    }
+    PTO_CREDIT_USERS = j.users || [];
+    tbody.innerHTML = PTO_CREDIT_USERS.map(renderPtoCreditUserRow).join('');
+  } catch {
+    panel.hidden = false;
+    tbody.innerHTML = `<tr><td colspan="8" class="muted">Error loading.</td></tr>`;
+  }
+}
+
+function renderPtoCreditUserRow(user) {
+  const button = (action, label) =>
+    `<button type="button" class="ghost" data-pto-credit="${action}" data-email="${escapeHtml(user.email)}">${label}</button>`;
+  const actions = [];
+  if (user.tracked) actions.push(button('history', 'History'));
+  if (user.offshore && user.canEdit) {
+    actions.push(button('account', user.tracked ? 'Edit' : 'Set up'));
+    if (user.tracked) actions.push(button('adjust', 'Adjust'));
+  }
+  const untracked = user.offshore ? 'Not tracked' : 'Client-side, not tracked';
+  const figures = user.tracked
+    ? `<td data-label="Accrual Day">${user.account.accrualDay}</td>
+       <td data-label="Balance">${fmtCredits(user.balance)}</td>
+       <td data-label="Booked">${fmtCredits(user.reserved)}</td>
+       <td data-label="Available">${fmtCredits(user.available)}</td>
+       <td data-label="Used This Year">${fmtCredits(user.usedThisYear)}</td>
+       <td data-label="Next Credit">${escapeHtml(user.nextAccrualDate)}</td>`
+    : `<td colspan="6" class="muted">${untracked}</td>`;
+  return `<tr>
+    <td data-label="User">${escapeHtml(user.name)}</td>
+    ${figures}
+    <td class="cell-actions" data-label="Actions"${actions.length ? '' : ' data-empty="true"'}>${actions.join(' ')}</td>
+  </tr>`;
+}
+
+function openPtoCreditModal(action, user) {
+  const modal = qs('ptoCreditModal');
+  const accountForm = qs('formPtoCreditAccount');
+  const adjustForm = qs('formPtoCreditAdjust');
+  if (!modal || !accountForm || !adjustForm) return;
+  PTO_CREDIT_EDIT_EMAIL = user.email;
+  accountForm.reset();
+  adjustForm.reset();
+  accountForm.hidden = action !== 'account';
+  adjustForm.hidden = action !== 'adjust';
+  const today = ymdTodayInReportTz();
+  qs('pto_credit_opening_date').max = today;
+  qs('pto_credit_effective').max = today;
+  qs('pto_credit_effective').value = today;
+  if (user.account) {
+    qs('pto_credit_day').value = user.account.accrualDay;
+    qs('pto_credit_opening').value = user.account.openingBalance;
+    qs('pto_credit_opening_date').value = user.account.openingDate;
+  } else {
+    qs('pto_credit_opening_date').value = today;
+  }
+  qs('ptoCreditModalTitle').textContent =
+    `${action === 'adjust' ? 'Adjust credits' : 'Credit account'}: ${user.name}`;
+  modal.showModal();
+}
+
+async function savePtoCredit(path, method, body) {
+  try {
+    const r = await apiFetch(
+      `/api/pto-credits/${encodeURIComponent(PTO_CREDIT_EDIT_EMAIL)}${path}`,
+      {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      },
+    );
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || !j.ok) {
+      alert(`Error: ${j.error || r.status}`);
+      return;
+    }
+    qs('ptoCreditModal').close();
+    await refreshPtoCredits();
+  } catch (err) {
+    alert(`Error: ${err.message}`);
+  }
+}
+
+qs('formPtoCreditAccount')?.addEventListener('submit', (e) => {
+  e.preventDefault();
+  savePtoCredit('', 'PUT', {
+    accrual_day: qs('pto_credit_day').value,
+    opening_balance: qs('pto_credit_opening').value,
+    opening_date: qs('pto_credit_opening_date').value,
+  });
+});
+
+qs('formPtoCreditAdjust')?.addEventListener('submit', (e) => {
+  e.preventDefault();
+  savePtoCredit('/adjustments', 'POST', {
+    amount: qs('pto_credit_amount').value,
+    effective_date: qs('pto_credit_effective').value,
+    reason: qs('pto_credit_reason').value.trim(),
+  });
+});
+
+qs('btnPtoCreditClose')?.addEventListener('click', () =>
+  qs('ptoCreditModal').close(),
+);
+
+qs('pto_user')?.addEventListener('change', () => loadPtoCredits());
+
+document.addEventListener('click', async (e) => {
+  const btn = e.target.closest('[data-pto-credit]');
+  if (!btn) return;
+  const user = PTO_CREDIT_USERS.find((u) => u.email === btn.dataset.email);
+  if (!user) return;
+  if (btn.dataset.ptoCredit !== 'history') {
+    openPtoCreditModal(btn.dataset.ptoCredit, user);
+    return;
+  }
+  qs('pto_user').value = user.email;
+  await loadPtoCredits();
+  qs('ptoCreditHistory').open = true;
+  qs('ptoCreditBar').scrollIntoView({ behavior: 'smooth', block: 'center' });
+});
 
 qs('btnPtoView')?.addEventListener('click', () => {
   const user = qs('pto_list_user')?.value.trim() || '';
@@ -2396,6 +2678,7 @@ document.addEventListener('click', async (e) => {
       await loadPtoEntries();
       if (fromPtoDetail) closePtoDetailModal();
     }
+    refreshPtoCredits();
   } catch (err) {
     alert(`Error: ${err.message}`);
   }
