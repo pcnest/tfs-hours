@@ -134,6 +134,11 @@ const PTO_CREDITS_ENABLED = parseBooleanEnv(
   process.env.PTO_CREDITS_ENABLED,
   false,
 );
+// Credit accounts are set up by admins; this opens the panel to PMs as well
+const PTO_CREDITS_PM_SETUP = parseBooleanEnv(
+  process.env.PTO_CREDITS_PM_SETUP,
+  false,
+);
 const EXTERNAL_PTO_RATE_LIMIT_MAX = 30;
 const EXTERNAL_PTO_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
 const externalPtoRateLimitBuckets = new Map();
@@ -5606,10 +5611,22 @@ function ptoCreditSummary(state) {
   return summary;
 }
 
+/** Who sees the PTO Credits panel and can change accounts. */
+function canSetUpPtoCredits(role) {
+  return role === 'admin' || (role === 'pm' && PTO_CREDITS_PM_SETUP);
+}
+
 /** Loads the person a PM or admin is about to change; sends the error itself. */
 async function findEditablePtoCreditUser(req, res) {
   if (!PTO_CREDITS_ENABLED) {
     res.status(404).json({ ok: false, error: 'PTO credits are not enabled' });
+    return null;
+  }
+  if (!canSetUpPtoCredits(req.userRole)) {
+    res.status(403).json({
+      ok: false,
+      error: 'only an admin can change PTO credit accounts for now',
+    });
     return null;
   }
   const resolved = await resolveRegisteredPtoUser('', req.params.email);
@@ -5662,7 +5679,9 @@ app.get(
   requireAuth,
   requireManagerOrAbove,
   async (req, res) => {
-    if (!PTO_CREDITS_ENABLED) return res.json({ ok: true, enabled: false });
+    // enabled: false hides the panel
+    if (!PTO_CREDITS_ENABLED || !canSetUpPtoCredits(req.userRole))
+      return res.json({ ok: true, enabled: false });
     try {
       const today = currentReportYmd();
       const r = await pool.query(
